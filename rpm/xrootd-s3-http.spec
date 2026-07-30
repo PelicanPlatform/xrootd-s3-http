@@ -7,10 +7,17 @@ License:        Apache-2.0
 URL:            https://github.com/PelicanPlatform/%{name}
 Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 
+%bcond_with xrootd6
+
+
 BuildRequires: cmake3
 BuildRequires: gcc-c++
 BuildRequires: make
-BuildRequires: xrootd-server-devel
+%if %{with xrootd6}
+BuildRequires: xrootd-server-devel >= 1:6, xrootd-server-devel < 1:7
+%else
+BuildRequires: xrootd-server-devel >= 1:5.9, xrootd-server-devel < 1:6
+%endif
 BuildRequires: libcurl-devel
 BuildRequires: openssl-devel
 BuildRequires: tinyxml2-devel
@@ -55,7 +62,7 @@ rm %{buildroot}%{_libdir}/libXrdPelicanHttpCore.so
 
 %changelog
 * Sat Dec 19 2026 Mátyás Selmeci <mselmeci@wisc.edu> - 0.6.10-2
-- Simplify spec file; drop explicit xrootd version dependencies
+- Simplify spec file
 
 * Mon Nov 23 2026 Mátyás Selmeci <mselmeci@wisc.edu> - 0.6.10-1
 - Make deadlock test setup xrootd-version agnostic
