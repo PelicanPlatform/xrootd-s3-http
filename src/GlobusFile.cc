@@ -66,8 +66,8 @@ int GlobusFile::Open(const char *path, int Oflag, mode_t Mode, XrdOucEnv &env) {
 			} else if (stat_rv != 0) {
 				// Unexpected stat error — propagate it.
 				m_log.Log(XrdHTTPServer::LogMask::Error, "GlobusFile::Open",
-						  "Stat of parent path failed",
-						  parent_path.c_str(), strerror(-stat_rv));
+						  "Stat of parent path failed", parent_path.c_str(),
+						  strerror(-stat_rv));
 				return stat_rv;
 			}
 		}

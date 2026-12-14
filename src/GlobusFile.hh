@@ -30,8 +30,7 @@ class GlobusFile final : public XrdOssWrapDF {
 
 	virtual ~GlobusFile() {}
 
-	int Open(const char *path, int Oflag, mode_t Mode,
-			 XrdOucEnv &env) override;
+	int Open(const char *path, int Oflag, mode_t Mode, XrdOucEnv &env) override;
 	int Fstat(struct stat *buf) override { return m_wrapped->Fstat(buf); }
 	ssize_t Read(void *buffer, off_t offset, size_t size) override {
 		return m_wrapped->Read(buffer, offset, size);
