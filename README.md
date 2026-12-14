@@ -306,11 +306,12 @@ ofs.osslib ++ libXrdOssPosc.so
 
 (an absolute path may be given if `libXrdOssPosc-5.so` does not reside in a system directory)
 
-There are three configuration commands for the POSC module:
+There are four configuration commands for the POSC module:
 
 ```
 posc.trace [all|error|warning|info|debug|none]
 posc.prefix posc_directory
+posc.export namespace_prefix staging_directory
 posc.bypass path1 [path2] [...]
 ```
 
@@ -334,9 +335,37 @@ posc.bypass path1 [path2] [...]
    The `posc.prefix` directory is not exported into the namespace; users will not be able to list
    its contents.
 
+   `posc.prefix` is the default staging directory: it is used for any upload not covered by a
+   `posc.export` line.  It may be omitted if at least one `posc.export` is given; uploads that
+   no `posc.export` covers are then refused with an I/O error.
+
+ - `posc.export`: Stages uploads under `namespace_prefix` in `staging_directory` instead of the
+   `posc.prefix` directory.  Both are absolute paths in the XRootD namespace.  Can be specified
+   multiple times; if several namespace prefixes contain the destination, the longest one wins.
+   Matching is done at path boundaries, as for `posc.bypass`.
+
+   Because a completed upload is moved into place with `rename()`, the staging directory must be on
+   the same filesystem as the destination.  When a server exports several mounts, give each one a
+   `posc.export` line with a staging directory on that mount; a convenient choice is a hidden
+   directory inside the export itself.  Example:
+
+   ```
+   posc.export /data /data/.posc
+   posc.export /scratch /scratch/.posc
+   ```
+
+   Every staging directory is hidden exactly like the `posc.prefix` directory: it cannot be
+   listed, stat'd, opened, or created, and it is omitted from listings of its parent.  A directory
+   that contains a staging directory cannot be renamed (`EBUSY`).  Staging directories are created
+   at startup if they do not exist.
+
+   The module refuses to start if a path is relative, if a namespace prefix is given twice, if a
+   staging directory equals or contains any `posc.export` namespace prefix (including its own), or
+   if one staging directory is nested inside another.
+
  - `posc.bypass`: Specifies path prefixes that should bypass the POSC mechanism entirely.  Files
    created under these paths will be written directly to their final location without staging
-   through the `posc.prefix` directory.  Can be specified multiple times (values are additive)
+   through a staging directory.  Can be specified multiple times (values are additive)
    and multiple space-delimited paths can be given per line.
 
    Path matching is done at path boundaries, not as string prefixes.  This means `/monitoring`
@@ -353,15 +382,16 @@ posc.bypass path1 [path2] [...]
    self-test or monitoring files) and where the temp-file-and-rename flow would interfere with
    readers that need immediate visibility.
 
-Files in the `posc.prefix` directory will have the following structure:
+Files in a staging directory (`posc.prefix` or a `posc.export` staging directory) will have the
+following structure:
 
 ```
-/$(posc.prefix)/$(username)/in-progress.$(timestamp).$(random)
+/$(staging_directory)/$(username)/in_progress.$(timestamp).$(random)
 ```
 
 where `$(username)` is the username as determined by the security framework (`anonymous` if unset).
 The user directory and files will be created with the user's credential as possible.  If using
-the multi-user plugin, this the `posc.prefix` directory should be world writable with the "sticky bit"
+the multi-user plugin, each staging directory should be world writable with the "sticky bit"
 set to allow any user to create a subdirectory (but not allow users to delete other directories).
 
 XRootD will never perform filesystem operations as root; it will not create as root and "chown" to the

@@ -22,18 +22,22 @@
 #include <XrdOss/XrdOssDefaultSS.hh>
 #include <XrdOuc/XrdOucEnv.hh>
 #include <XrdSec/XrdSecEntity.hh>
+#include <XrdSys/XrdSysError.hh>
 #include <XrdSys/XrdSysLogger.hh>
 #include <XrdVersion.hh>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits.h>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 class TestPosc : public testing::Test {
   protected:
@@ -470,4 +474,319 @@ TEST_F(TestPoscBypass, BypassDoesNotMatchPartialComponent) {
 	struct stat sb;
 	rv = m_posc_fs->Stat("/monitoringextra/test.txt", &sb, 0, &m_env);
 	ASSERT_EQ(rv, 0) << "File should exist after close: " << strerror(-rv);
+}
+
+// List the entries of `path` through the POSC layer, skipping "." and "..".
+static std::vector<std::string>
+ListDir(PoscFileSystem &fs, const std::string &path, XrdOucEnv &env, int &rv) {
+	std::vector<std::string> entries;
+	std::unique_ptr<XrdOssDF> dp(fs.newDir());
+	if ((rv = dp->Opendir(path.c_str(), env)) != 0) {
+		return entries;
+	}
+	char fname[NAME_MAX];
+	while (((rv = dp->Readdir(fname, NAME_MAX)) == 0) && (fname[0] != '\0')) {
+		if (strcmp(fname, ".") && strcmp(fname, "..")) {
+			entries.emplace_back(fname);
+		}
+	}
+	dp->Close();
+	return entries;
+}
+
+static bool Contains(const std::vector<std::string> &entries,
+					 const std::string &name) {
+	return std::find(entries.begin(), entries.end(), name) != entries.end();
+}
+
+// Test fixture with per-export staging directories, including staging
+// directories that sit inside their own export and a nested export.
+class TestPoscExports : public TestPosc {
+  protected:
+	std::string GetConfig() override {
+		std::stringstream ss;
+		ss << "oss.localroot " << m_temp_dir << "\n";
+		ss << "posc.prefix /posc_default\n"
+			  "posc.export /data /data/.posc\n"
+			  "posc.export /data/sub/ /data/sub/.posc-sub/\n"
+			  "posc.export /other /staging/other\n"
+			  "posc.trace debug\n";
+		return ss.str();
+	}
+
+	// Open `path` for upload, returning the staging filename used.
+	std::string StartUpload(XrdOssDF &fp, const std::string &path) {
+		m_env.Put("oss.asize", "0");
+		auto rv = fp.Open(path.c_str(), O_CREAT | O_RDWR, 0644, m_env);
+		EXPECT_EQ(rv, 0) << "Failed to open " << path << ": " << strerror(-rv);
+		auto pfp = dynamic_cast<PoscFile *>(&fp);
+		EXPECT_NE(pfp, nullptr);
+		return pfp ? pfp->GetPoscFilename() : "";
+	}
+
+	const std::vector<std::string> m_all_staging{"/posc_default", "/data/.posc",
+												 "/data/sub/.posc-sub",
+												 "/staging/other"};
+};
+
+TEST_F(TestPoscExports, LongestPrefixRouting) {
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/data/file"), "/data/.posc");
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/data"), "/data/.posc");
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/data/sub/file"),
+			  "/data/sub/.posc-sub");
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/data/sub/a/b/c"),
+			  "/data/sub/.posc-sub");
+	// Matching is by path component, not string prefix.
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/data/subway/file"), "/data/.posc");
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/database/file"), "/posc_default");
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/other/a/b"), "/staging/other");
+	EXPECT_EQ(m_posc_fs->StagingDirFor("/elsewhere/file"), "/posc_default");
+
+	std::vector<std::filesystem::path> expected(m_all_staging.begin(),
+												m_all_staging.end());
+	EXPECT_EQ(m_posc_fs->StagingDirs(), expected);
+}
+
+TEST_F(TestPoscExports, UploadsStageInTheirExport) {
+	const std::vector<std::pair<std::string, std::string>> cases{
+		{"/data/file.txt", "/data/.posc/anonymous/in_progress."},
+		{"/data/sub/deeper/file.txt",
+		 "/data/sub/.posc-sub/anonymous/in_progress."},
+		{"/other/file.txt", "/staging/other/anonymous/in_progress."},
+		{"/elsewhere/file.txt", "/posc_default/anonymous/in_progress."},
+	};
+	for (const auto &[path, staging_prefix] : cases) {
+		std::unique_ptr<XrdOssDF> fp(m_posc_fs->newFile());
+		auto posc_filename = StartUpload(*fp, path);
+		EXPECT_EQ(posc_filename.rfind(staging_prefix, 0), 0)
+			<< "Upload to " << path << " staged at " << posc_filename;
+
+		struct stat sb;
+		EXPECT_EQ(m_default_oss->Stat(posc_filename.c_str(), &sb, 0, &m_env), 0)
+			<< "Staging file missing on disk: " << posc_filename;
+		EXPECT_EQ(m_posc_fs->Stat(path.c_str(), &sb, 0, &m_env), -ENOENT)
+			<< "In-progress upload visible at " << path;
+
+		ASSERT_EQ(fp->Close(), 0) << "Failed to close " << path;
+		EXPECT_EQ(m_posc_fs->Stat(path.c_str(), &sb, 0, &m_env), 0)
+			<< "Upload missing after close: " << path;
+		EXPECT_EQ(m_default_oss->Stat(posc_filename.c_str(), &sb, 0, &m_env),
+				  -ENOENT)
+			<< "Staging file left behind: " << posc_filename;
+	}
+}
+
+TEST_F(TestPoscExports, StagingDirsCreatedAtStartup) {
+	for (const auto &dir : m_all_staging) {
+		struct stat sb;
+		ASSERT_EQ(m_default_oss->Stat(dir.c_str(), &sb, 0, &m_env), 0)
+			<< "Staging directory not created: " << dir;
+		EXPECT_TRUE(S_ISDIR(sb.st_mode)) << dir;
+	}
+}
+
+TEST_F(TestPoscExports, StagingDirsHidden) {
+	// Put an in-progress upload in every staging directory.
+	std::vector<std::unique_ptr<XrdOssDF>> uploads;
+	std::vector<std::string> posc_files;
+	for (const auto &path : {"/data/f", "/data/sub/f", "/other/f", "/top/f"}) {
+		uploads.emplace_back(m_posc_fs->newFile());
+		posc_files.push_back(StartUpload(*uploads.back(), path));
+	}
+
+	for (const auto &dir : m_all_staging) {
+		SCOPED_TRACE(dir);
+		struct stat sb;
+		EXPECT_EQ(m_posc_fs->Stat(dir.c_str(), &sb, 0, &m_env), -ENOENT);
+		EXPECT_EQ(m_posc_fs->Stat((dir + "/anonymous").c_str(), &sb, 0, &m_env),
+				  -ENOENT);
+		EXPECT_EQ(m_posc_fs->Mkdir((dir + "/foo").c_str(), 0755, 1, &m_env),
+				  -EIO);
+		EXPECT_EQ(m_posc_fs->Unlink((dir + "/anonymous").c_str(), 0, &m_env),
+				  -ENOENT);
+		EXPECT_EQ(m_posc_fs->Rename(dir.c_str(), "/renamed", &m_env, &m_env),
+				  -ENOENT);
+		EXPECT_EQ(
+			m_posc_fs->Rename("/top", (dir + "/moved").c_str(), &m_env, &m_env),
+			-ENOENT);
+
+		char buff[PATH_MAX];
+		EXPECT_EQ(m_posc_fs->Lfn2Pfn(dir.c_str(), buff, sizeof(buff)), -ENOENT);
+		int rc = 0;
+		EXPECT_EQ(m_posc_fs->Lfn2Pfn(dir.c_str(), buff, sizeof(buff), rc),
+				  nullptr);
+		EXPECT_EQ(rc, -ENOENT);
+
+		int rv;
+		ListDir(*m_posc_fs, dir, m_env, rv);
+		EXPECT_EQ(rv, -ENOENT) << "Opendir of staging dir should fail";
+	}
+
+	// Non-normalized spellings must not reach a staging directory either.
+	for (const auto &path :
+		 {"/data/./.posc", "/data//.posc/", "/data/sub/../.posc/anonymous",
+		  "//posc_default"}) {
+		struct stat sb;
+		EXPECT_EQ(m_posc_fs->Stat(path, &sb, 0, &m_env), -ENOENT) << path;
+	}
+
+	// The in-progress files themselves cannot be opened for reading.
+	for (const auto &posc_file : posc_files) {
+		std::unique_ptr<XrdOssDF> fp(m_posc_fs->newFile());
+		EXPECT_EQ(fp->Open(posc_file.c_str(), O_RDONLY, 0, m_env), -ENOENT)
+			<< posc_file;
+	}
+
+	// Listings omit the staging directories but nothing else.
+	int rv;
+	auto root = ListDir(*m_posc_fs, "/", m_env, rv);
+	ASSERT_EQ(rv, 0);
+	EXPECT_FALSE(Contains(root, "posc_default"));
+	EXPECT_TRUE(Contains(root, "data"));
+	EXPECT_TRUE(Contains(root, "staging"));
+	EXPECT_TRUE(Contains(root, "top"));
+
+	auto data = ListDir(*m_posc_fs, "/data", m_env, rv);
+	ASSERT_EQ(rv, 0);
+	EXPECT_FALSE(Contains(data, ".posc"));
+	EXPECT_TRUE(Contains(data, "sub"));
+	EXPECT_FALSE(Contains(data, "f")) << "In-progress upload is listed";
+
+	auto sub = ListDir(*m_posc_fs, "/data/sub", m_env, rv);
+	ASSERT_EQ(rv, 0);
+	EXPECT_FALSE(Contains(sub, ".posc-sub"));
+
+	auto staging = ListDir(*m_posc_fs, "/staging", m_env, rv);
+	ASSERT_EQ(rv, 0);
+	EXPECT_FALSE(Contains(staging, "other"));
+
+	for (auto &fp : uploads) {
+		EXPECT_EQ(fp->Close(), 0);
+	}
+	data = ListDir(*m_posc_fs, "/data", m_env, rv);
+	ASSERT_EQ(rv, 0);
+	EXPECT_TRUE(Contains(data, "f")) << "Finished upload is not listed";
+	EXPECT_FALSE(Contains(data, ".posc"));
+}
+
+TEST_F(TestPoscExports, RenameOfStagingAncestorRefused) {
+	// Renaming /data would carry /data/.posc (and in-progress uploads) along.
+	EXPECT_EQ(m_posc_fs->Rename("/data", "/data2", &m_env, &m_env), -EBUSY);
+	EXPECT_EQ(m_posc_fs->Rename("/data/sub/", "/sub2", &m_env, &m_env), -EBUSY);
+
+	// Renaming a directory that holds no staging directory still works.
+	ASSERT_EQ(m_posc_fs->Mkdir("/data/plain", 0755, 1, &m_env), 0);
+	EXPECT_EQ(m_posc_fs->Rename("/data/plain", "/data/plain2", &m_env, &m_env),
+			  0);
+}
+
+TEST_F(TestPoscExports, ExpiryCoversAllStagingDirs) {
+	std::vector<std::unique_ptr<XrdOssDF>> uploads;
+	std::vector<std::string> posc_files;
+	for (const auto &path : {"/data/f", "/data/sub/f", "/other/f", "/top/f"}) {
+		uploads.emplace_back(m_posc_fs->newFile());
+		posc_files.push_back(StartUpload(*uploads.back(), path));
+	}
+
+	// A negative timeout makes every existing file stale without sleeping.
+	PoscFileSystem::SetFileTimeout(std::chrono::hours(-1));
+	m_posc_fs->ExpireFiles();
+	PoscFileSystem::SetFileTimeout(std::chrono::hours(1));
+
+	for (const auto &posc_file : posc_files) {
+		struct stat sb;
+		EXPECT_EQ(m_default_oss->Stat(posc_file.c_str(), &sb, 0, &m_env),
+				  -ENOENT)
+			<< "Stale staging file not expired: " << posc_file;
+	}
+}
+
+// Every upload is covered by posc.export, so posc.prefix is optional.
+class TestPoscExportOnly : public TestPosc {
+  protected:
+	std::string GetConfig() override {
+		std::stringstream ss;
+		ss << "oss.localroot " << m_temp_dir << "\n";
+		ss << "posc.export /data /data/.posc\n"
+			  "posc.bypass /data/monitoring\n"
+			  "posc.trace debug\n";
+		return ss.str();
+	}
+};
+
+TEST_F(TestPoscExportOnly, NoDefaultPrefix) {
+	EXPECT_EQ(m_posc_fs->StagingDirs(),
+			  std::vector<std::filesystem::path>{"/data/.posc"});
+
+	std::unique_ptr<XrdOssDF> fp(m_posc_fs->newFile());
+	m_env.Put("oss.asize", "0");
+	auto rv = fp->Open("/data/file.txt", O_CREAT | O_RDWR, 0644, m_env);
+	ASSERT_EQ(rv, 0) << strerror(-rv);
+	EXPECT_EQ(dynamic_cast<PoscFile *>(fp.get())->GetPoscFilename().rfind(
+				  "/data/.posc/anonymous/", 0),
+			  0);
+	ASSERT_EQ(fp->Close(), 0);
+
+	// No staging directory covers this path: the upload is refused rather
+	// than written non-atomically.
+	std::unique_ptr<XrdOssDF> fp2(m_posc_fs->newFile());
+	EXPECT_EQ(fp2->Open("/outside/file.txt", O_CREAT | O_RDWR, 0644, m_env),
+			  -EIO);
+
+	// Bypass prefixes still skip staging, even inside an export.
+	ASSERT_EQ(m_posc_fs->Mkdir("/data/monitoring", 0755, 1, &m_env), 0);
+	std::unique_ptr<XrdOssDF> fp3(m_posc_fs->newFile());
+	rv = fp3->Open("/data/monitoring/probe", O_CREAT | O_RDWR, 0644, m_env);
+	ASSERT_EQ(rv, 0) << strerror(-rv);
+	struct stat sb;
+	EXPECT_EQ(m_posc_fs->Stat("/data/monitoring/probe", &sb, 0, &m_env), 0)
+		<< "Bypassed file should be visible before close";
+	EXPECT_EQ(fp3->Close(), 0);
+}
+
+class TestPoscConfigErrors : public TestPosc {
+  protected:
+	// Returns true if a PoscFileSystem configured with `posc_lines` fails to
+	// construct.
+	bool ConfigRejected(const std::string &posc_lines) {
+		auto fname = m_temp_dir + "/bad.cfg";
+		std::string contents =
+			"oss.localroot " + m_temp_dir + "\n" + posc_lines + "\n";
+		EXPECT_TRUE(writeShortFile(fname, contents, O_CREAT | O_TRUNC));
+		std::unique_ptr<XrdSysError> log(
+			new XrdSysError(m_logger.get(), "posc_"));
+		try {
+			std::unique_ptr<PoscFileSystem> fs(new PoscFileSystem(
+				m_default_oss, std::move(log), fname.c_str(), &m_env));
+		} catch (const std::runtime_error &) {
+			return true;
+		}
+		return false;
+	}
+};
+
+TEST_F(TestPoscConfigErrors, InvalidExports) {
+	// Relative paths.
+	EXPECT_TRUE(ConfigRejected("posc.export data /data/.posc"));
+	EXPECT_TRUE(ConfigRejected("posc.export /data data/.posc"));
+	EXPECT_TRUE(ConfigRejected("posc.prefix posc"));
+	// Wrong number of arguments.
+	EXPECT_TRUE(ConfigRejected("posc.export /data"));
+	EXPECT_TRUE(ConfigRejected("posc.export /data /data/.posc /extra"));
+	// Staging directory equal to (or containing) its namespace prefix.
+	EXPECT_TRUE(ConfigRejected("posc.export /data /data"));
+	EXPECT_TRUE(ConfigRejected("posc.export /data/ /data"));
+	EXPECT_TRUE(ConfigRejected("posc.export /data/sub /data"));
+	EXPECT_TRUE(ConfigRejected("posc.export /data /"));
+	// posc.prefix hiding an export.
+	EXPECT_TRUE(ConfigRejected("posc.prefix /data\n"
+							   "posc.export /data/sub /data/sub/.posc"));
+	// Same namespace prefix twice.
+	EXPECT_TRUE(ConfigRejected("posc.export /data /data/.posc\n"
+							   "posc.export /data/ /data/.posc2"));
+	// Nested staging directories.
+	EXPECT_TRUE(ConfigRejected("posc.prefix /posc\n"
+							   "posc.export /data /posc/data"));
+	// No staging directory at all.
+	EXPECT_TRUE(ConfigRejected("posc.trace debug"));
 }
