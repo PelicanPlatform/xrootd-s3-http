@@ -623,14 +623,7 @@ void AmazonS3Head::parseResponse() {
 			if (attr == "content-length") {
 				m_size = std::stol(value);
 			} else if (attr == "last-modified") {
-				struct tm t;
-				char *eos = strptime(value.c_str(), "%a, %d %b %Y %T %Z", &t);
-				if (eos == &value.c_str()[value.size()]) {
-					auto epoch = timegm(&t);
-					if (epoch != -1) {
-						m_last_modified = epoch;
-					}
-				}
+				parseHttpDate(value, m_last_modified);
 			}
 		}
 

@@ -344,6 +344,33 @@ TEST(UrlEncoding, RoundTrip) {
 // ParseListBucketResult tests
 // ---------------------------------------------------------------------------
 
+// parseHttpDate must not depend on the local time zone; on macOS, strptime's
+// %Z would shift the result by the local UTC offset.
+TEST(HttpDate, ParsesIndependentOfLocalTimeZone) {
+	const char *old_tz = getenv("TZ");
+	std::string saved = old_tz ? old_tz : "";
+	setenv("TZ", "America/Chicago", 1);
+	tzset();
+
+	time_t result = 0;
+	EXPECT_TRUE(parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT", result));
+	EXPECT_EQ(result, 784111777);
+
+	result = 42;
+	EXPECT_FALSE(parseHttpDate("Sun, 06 Nov 1994 08:49:37", result));
+	EXPECT_FALSE(parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT junk", result));
+	EXPECT_FALSE(parseHttpDate("1994-11-06T08:49:37Z", result));
+	EXPECT_FALSE(parseHttpDate("", result));
+	EXPECT_EQ(result, 42);
+
+	if (old_tz) {
+		setenv("TZ", saved.c_str(), 1);
+	} else {
+		unsetenv("TZ");
+	}
+	tzset();
+}
+
 TEST(S3ListParsing, BasicKeysAndPrefixes) {
 	std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">

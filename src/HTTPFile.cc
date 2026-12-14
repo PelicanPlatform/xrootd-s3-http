@@ -211,14 +211,7 @@ int HTTPFile::Fstat(struct stat *buff) {
 			if (attr == "content-length") {
 				this->content_length = std::stol(value);
 			} else if (attr == "last-modified") {
-				struct tm t;
-				char *eos = strptime(value.c_str(), "%a, %d %b %Y %T %Z", &t);
-				if (eos == &value.c_str()[value.size()]) {
-					time_t epoch = timegm(&t);
-					if (epoch != -1) {
-						this->last_modified = epoch;
-					}
-				}
+				parseHttpDate(value, this->last_modified);
 			}
 		}
 
