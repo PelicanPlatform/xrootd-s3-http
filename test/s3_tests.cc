@@ -145,6 +145,27 @@ s3.end
 	}
 };
 
+// The listed directory is in a public bucket we do not control, and its
+// owner edits these files from time to time.  Rather than pin their sizes,
+// check that the size each listing entry reports matches a Stat of the same
+// object, which exercises the listing parser without depending on content.
+void ExpectListedSizeMatchesStat(S3FileSystem &fs, const std::string &dirname,
+								 const std::string &name,
+								 const struct stat &listed) {
+	auto path = dirname;
+	if (path.empty() || path.back() != '/') {
+		path += '/';
+	}
+	path += name;
+	struct stat statted;
+	auto rv = fs.Stat(path.c_str(), &statted);
+	ASSERT_EQ(rv, 0) << "Failed to stat " << path << " (" << strerror(-rv)
+					 << ")";
+	ASSERT_GT(listed.st_size, 0) << "Listing reported no size for " << path;
+	ASSERT_EQ(listed.st_size, statted.st_size)
+		<< "Listing and stat disagree on the size of " << path;
+}
+
 void TestDirectoryContents(S3FileSystem &fs, const std::string &dirname) {
 	std::unique_ptr<XrdOssDF> dir(fs.newDir());
 	ASSERT_TRUE(dir);
@@ -164,21 +185,21 @@ void TestDirectoryContents(S3FileSystem &fs, const std::string &dirname) {
 	ASSERT_EQ(std::string(&name[0]), "cellbrowser.json.bak");
 	ASSERT_EQ(buf.st_mode & S_IFREG,
 			  static_cast<decltype(buf.st_mode)>(S_IFREG));
-	ASSERT_EQ(buf.st_size, 672);
+	ExpectListedSizeMatchesStat(fs, dirname, "cellbrowser.json.bak", buf);
 
 	rv = dir->Readdir(&name[0], 255);
 	ASSERT_EQ(rv, 0);
 	ASSERT_EQ(std::string(&name[0]), "dataset.json");
 	ASSERT_EQ(buf.st_mode & S_IFREG,
 			  static_cast<decltype(buf.st_mode)>(S_IFREG));
-	ASSERT_EQ(buf.st_size, 1847);
+	ExpectListedSizeMatchesStat(fs, dirname, "dataset.json", buf);
 
 	rv = dir->Readdir(&name[0], 255);
 	ASSERT_EQ(rv, 0);
 	ASSERT_EQ(std::string(&name[0]), "desc.json");
 	ASSERT_EQ(buf.st_mode & S_IFREG,
 			  static_cast<decltype(buf.st_mode)>(S_IFREG));
-	ASSERT_EQ(buf.st_size, 1091);
+	ExpectListedSizeMatchesStat(fs, dirname, "desc.json", buf);
 
 	rv = dir->Readdir(&name[0], 255);
 	ASSERT_EQ(rv, 0);
