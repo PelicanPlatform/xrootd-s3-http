@@ -522,7 +522,7 @@ int PoscFileSystem::Rename(const char *oPath, const char *nPath,
 				   "Failing rename as source path in POSC directory", oPath);
 		return -ENOENT;
 	}
-	if (InPoscDir(oPath)) {
+	if (InPoscDir(nPath)) {
 		m_log->Log(LogMask::Debug, "POSC",
 				   "Failing rename as destination path in POSC directory",
 				   nPath);
