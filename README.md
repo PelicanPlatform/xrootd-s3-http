@@ -37,7 +37,7 @@ make
 If building XRootD from source instead, add `-DXROOTD_DIR` to the CMake command line
 to point it at the installed directory.
 
-Dependency packages (tinyxml, gtest, and minio/mc for tests) are automatically downloaded
+Dependency packages (tinyxml and gtest) are automatically downloaded
 if they are not present in the build environment.
 
 ### Building with Tests
@@ -56,6 +56,11 @@ To run the test framework, execute `ctest` from the build directory:
 ```
 ctest
 ```
+
+Most S3 tests run against a local S3 server, the [Versity S3 Gateway](https://github.com/versity/versitygw) (`versitygw`).
+CMake looks for `versitygw` on `PATH` and skips those tests if it is missing.
+To install the release CI uses, run `.github/scripts/install_versitygw.sh <dir>` and put `<dir>` on `PATH`.
+Configure with `-DREQUIRE_S3_SERVER=ON` to make a missing server an error instead of a skip, as CI does.
 
 ## Configuration
 

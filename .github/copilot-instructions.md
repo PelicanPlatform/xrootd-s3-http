@@ -40,7 +40,7 @@ cd build
 ctest                           # Run all tests
 ctest -R <pattern>              # Run tests matching pattern
 ctest --output-on-failure       # Show output for failed tests
-ctest -E "s3_basic|S3"          # Exclude S3 tests (require MinIO)
+ctest -E "s3_basic|S3"          # Exclude S3 tests (require versitygw)
 ```
 
 ## Code Style Guidelines

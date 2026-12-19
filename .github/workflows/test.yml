@@ -84,22 +84,6 @@ jobs:
         go install github.com/bbockelm/go-wrk@92dbe19
         cp ~/go/bin/go-wrk release_dir/bin/
 
-        # Download minio and mc for S3 tests (platform-specific)
-        if [[ "$(uname -s)" == "Darwin" ]]; then
-          MINIO_OS="darwin"
-        else
-          MINIO_OS="linux"
-        fi
-        if [[ "$(uname -m)" == "arm64" || "$(uname -m)" == "aarch64" ]]; then
-          MINIO_ARCH="arm64"
-        else
-          MINIO_ARCH="amd64"
-        fi
-        curl -o release_dir/bin/minio "https://dl.min.io/server/minio/release/${MINIO_OS}-${MINIO_ARCH}/minio"
-        chmod +x release_dir/bin/minio
-        curl -o release_dir/bin/mc "https://dl.min.io/client/mc/release/${MINIO_OS}-${MINIO_ARCH}/mc"
-        chmod +x release_dir/bin/mc
-
     - name: Upload XRootD to cache
       uses: actions/cache/save@v4
       if: steps.cache.outputs.cache-hit != 'true'
@@ -107,6 +91,22 @@ jobs:
       with:
         path: ${{ runner.workspace }}/xrootd/build/release_dir
         key: ${{ steps.cache_key.outputs.key }}
+
+    # The S3 tests run against the Versity S3 Gateway.  The install script
+    # pins its release and SHA-256, so the cache key follows the script.
+    - name: Restore S3 test server from cache
+      uses: actions/cache@v4
+      id: versitygw-cache
+      with:
+        path: ${{ runner.workspace }}/versitygw
+        key: versitygw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install_versitygw.sh') }}
+
+    - name: Install S3 test server
+      if: steps.versitygw-cache.outputs.cache-hit != 'true'
+      run: .github/scripts/install_versitygw.sh "${{ runner.workspace }}/versitygw"
+
+    - name: Put S3 test server on PATH
+      run: echo "${{ runner.workspace }}/versitygw" >> "$GITHUB_PATH"
 
     - name: Install build deps
       if: steps.cache.outputs.cache-hit == 'true'
@@ -121,7 +121,7 @@ jobs:
     - name: Configure CMake
       shell: bash
       working-directory: ${{runner.workspace}}/build
-      run: CMAKE_PREFIX_PATH=$PWD/../xrootd/build/release_dir/lib/cmake/XRootD cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DENABLE_TESTS=yes -DENABLE_ASAN=true -DXROOTD_PLUGINS_EXTERNAL_GTEST=${{ matrix.external-gtest }}
+      run: CMAKE_PREFIX_PATH=$PWD/../xrootd/build/release_dir/lib/cmake/XRootD cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DENABLE_TESTS=yes -DREQUIRE_S3_SERVER=ON -DENABLE_ASAN=true -DXROOTD_PLUGINS_EXTERNAL_GTEST=${{ matrix.external-gtest }}
 
     - name: Build
       working-directory: ${{runner.workspace}}/build

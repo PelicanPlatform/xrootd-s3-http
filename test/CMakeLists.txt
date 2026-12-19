@@ -1,55 +1,11 @@
-set(EXECUTABLES "minio" "mc")
-
-foreach(EXE IN LISTS EXECUTABLES)
-
-  find_program(EXE_BIN ${EXE} HINTS "${CMAKE_CURRENT_BINARY_DIR}")
-
-  if(NOT EXE_BIN)
-    message("Didnt find ${EXE}. Downloading it ...")
-
-    if (APPLE)
-      set(SYS_NAME "darwin")
-    else()
-      set(SYS_NAME "linux")
-    endif()
-
-    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" OR
-       CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-      set(SYS_PROC "arm64")
-    else()
-      set(SYS_PROC "amd64")
-    endif()
-
-    if (EXE STREQUAL "minio")
-      set(DIR "server")
-    else()
-      set(DIR "client")
-    endif()
-
-    set(URL "https://dl.min.io/${DIR}/${EXE}/release/${SYS_NAME}-${SYS_PROC}/${EXE}")
-    set(FILE "${CMAKE_CURRENT_BINARY_DIR}/${EXE}")
-    message("Downloading ${URL} to ${FILE}")
-    file(DOWNLOAD "${URL}" "${FILE}" STATUS download_status)
-
-    list(GET download_status 0 RESULT_CODE)
-    if (RESULT_CODE EQUAL 0)
-      file(CHMOD "${FILE}" PERMISSIONS
-             OWNER_READ OWNER_WRITE OWNER_EXECUTE
-             GROUP_READ GROUP_EXECUTE
-             WORLD_READ WORLD_EXECUTE)
-    else()
-      file(REMOVE "${FILE}")
-      message(WARNING "Failed to download ${EXE}: ${RESULT_CODE}")
-    endif()
-
+# The S3 tests run against the Versity S3 Gateway (versitygw); see
+# .github/scripts/install_versitygw.sh to install the pinned release.
+find_program(VERSITYGW_BIN versitygw HINTS "${CMAKE_CURRENT_BINARY_DIR}")
+if (NOT VERSITYGW_BIN)
+  if (REQUIRE_S3_SERVER)
+    message(FATAL_ERROR "versitygw was not found and REQUIRE_S3_SERVER is set; install it with .github/scripts/install_versitygw.sh")
   endif()
-
-endforeach()
-
-find_program(MINIO_BIN minio HINTS "${CMAKE_CURRENT_BINARY_DIR}")
-find_program(MC_BIN mc       HINTS "${CMAKE_CURRENT_BINARY_DIR}")
-if (NOT MINIO_BIN OR NOT MC_BIN)
-  message(WARNING "minio and/or mc are missing, will skip many s3 tests")
+  message(WARNING "versitygw is missing, will skip many s3 tests")
 endif()
 
 include(GoogleTest)
@@ -100,7 +56,7 @@ set_tests_properties(${accHttpCalloutUnitTests}
     ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan-suppressions.txt"
 )
 
-if (MINIO_BIN AND MC_BIN)
+if (VERSITYGW_BIN)
   gtest_add_tests(TARGET s3-unit-test TEST_LIST s3UnitTests)
   set_tests_properties(${s3UnitTests}
     PROPERTIES
@@ -252,16 +208,16 @@ set_tests_properties(Deadlock::basic::test
 )
 
 ####
-#   Start of S3 tests, which require minio and mc
+#   Start of S3 tests, which require versitygw
 ####
-if (MINIO_BIN AND MC_BIN)
+if (VERSITYGW_BIN)
   add_test(NAME S3::s3_basic::setup
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/s3-setup.sh" s3_basic)
 
   set_tests_properties(S3::s3_basic::setup
     PROPERTIES
       FIXTURES_SETUP S3::s3_basic
-      ENVIRONMENT "BINARY_DIR=${CMAKE_BINARY_DIR};SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR};XROOTD_BINDIR=${XRootD_DATA_DIR}/../bin;LD_LIBRARY_PATH=${XRootD_LIB_DIR};MINIO_BIN=${MINIO_BIN};MC_BIN=${MC_BIN}"
+      ENVIRONMENT "BINARY_DIR=${CMAKE_BINARY_DIR};SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR};XROOTD_BINDIR=${XRootD_DATA_DIR}/../bin;LD_LIBRARY_PATH=${XRootD_LIB_DIR};VERSITYGW_BIN=${VERSITYGW_BIN}"
   )
 
   add_test(NAME S3::s3_basic::teardown

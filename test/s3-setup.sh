@@ -26,13 +26,8 @@ fi
 
 echo "Setting up S3 server for $TEST_NAME test"
 
-if [ -z "$MINIO_BIN" ]; then
-  echo "minio binary not found; cannot run unit test"
-  exit 1
-fi
-
-if [ -z "$MC_BIN" ]; then
-  echo "mc binary not found; cannot run unit test"
+if [ -z "$VERSITYGW_BIN" ]; then
+  echo "versitygw binary not found; cannot run unit test"
   exit 1
 fi
 
@@ -46,24 +41,22 @@ mkdir -p "$BINARY_DIR/tests/$TEST_NAME"
 RUNDIR=$(mktemp -d -p "$BINARY_DIR/tests/$TEST_NAME" test_run.XXXXXXXX)
 
 if [ ! -d "$RUNDIR" ]; then
-  echo "Failed to create test run directory; cannot run minio"
+  echo "Failed to create test run directory; cannot run the S3 server"
   exit 1
 fi
 
 echo "Using $RUNDIR as the test run's home directory."
 cd "$RUNDIR"
 
-MINIO_DATADIR="$RUNDIR/minio-data"
-MINIO_CLIENTDIR="$RUNDIR/minio-client"
+S3_DATADIR="$RUNDIR/s3-data"
 MINIO_CERTSDIR="$RUNDIR/minio-certs"
 XROOTD_CONFIGDIR="$RUNDIR/xrootd-config"
 mkdir -p "$XROOTD_CONFIGDIR"
 XROOTD_RUNDIR=$(mktemp -d -p /tmp xrootd_test.XXXXXXXX)
 
-mkdir -p "$MINIO_DATADIR"
+mkdir -p "$S3_DATADIR"
 mkdir -p "$MINIO_CERTSDIR/ca"
 mkdir -p "$MINIO_CERTSDIR/CAs"
-mkdir -p "$MINIO_CLIENTDIR"
 
 echo > "$BINARY_DIR/tests/$TEST_NAME/server.log"
 
@@ -142,63 +135,81 @@ if [ "$?" -ne 0 ]; then
   exit 1
 fi
 
-# Set the minio root credentials:
+# Credentials for the S3 server.  They are random per run, so a server left
+# over from another run (or anything else on the port we pick) cannot pass
+# the readiness check below, which needs a request signed with them.
+S3_ACCESS_KEY="vgw$(openssl rand -hex 8)"
+S3_SECRET_KEY="$(openssl rand -hex 16)"
+printf "%s" "$S3_ACCESS_KEY" > "$RUNDIR/access_key"
+printf "%s" "$S3_SECRET_KEY" > "$RUNDIR/secret_key"
+BUCKET_NAME=test-bucket
+S3_HOST=$(hostname)
 
-export MINIO_ROOT_USER=minioadmin
-export MINIO_ROOT_PASSWORD=QXDEiQxQw8qY
-MINIO_USER=miniouser
-MINIO_PASSWORD=2Z303QCzRI7s
-printf "%s" "$MINIO_USER" > "$RUNDIR/access_key"
-printf "%s" "$MINIO_PASSWORD" > "$RUNDIR/secret_key"
+# Sign requests to the S3 server with curl's built-in SigV4 support.  The
+# setup does not verify the server's certificate, as `mc --insecure` did
+# before; the plugin under test does verify it, against X509_CA_FILE.
+s3_curl() {
+  curl -sS -k --fail --aws-sigv4 "aws:amz:us-east-1:s3" --user "$S3_ACCESS_KEY:$S3_SECRET_KEY" "$@"
+}
 
-# Launch minio
-"$MINIO_BIN" --certs-dir "$MINIO_CERTSDIR" server --address "$(hostname):0" "$MINIO_DATADIR" 0<&- >"$BINARY_DIR/tests/$TEST_NAME/server.log" 2>&1 &
-MINIO_PID=$!
-echo "minio daemon PID: $MINIO_PID"
-sleep 1
-MINIO_URL=$(grep "API: " "$BINARY_DIR/tests/$TEST_NAME/server.log" | tr ':' ' ' | awk '{print $NF}' | tail -n 1)
-IDX=0
-while [ -z "$MINIO_URL" ]; do
-  sleep 1
-  MINIO_URL=$(grep "API: " "$BINARY_DIR/tests/$TEST_NAME/server.log" | tr ':' ' ' | awk '{print $NF}' | tail -n 1)
-  IDX=$(($IDX+1))
-  if [ $IDX -gt 1 ]; then
-    echo "Waiting for minio to start ($IDX seconds so far) ..."
-  fi
-  if [ $IDX -eq 60 ]; then
-    echo "minio failed to start - failing"
-    exit 1
+# versitygw cannot listen on port 0 and report the port it got, so pick a
+# port and retry on another if the server fails to bind.  The server counts
+# as up once a request signed with this run's credentials creates the bucket.
+S3_SERVER_PID=
+for ATTEMPT in 1 2 3 4 5; do
+  S3_PORT=$(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 20000 + 30000 ))
+  S3_URL="https://$S3_HOST:$S3_PORT"
+  ROOT_ACCESS_KEY="$S3_ACCESS_KEY" ROOT_SECRET_KEY="$S3_SECRET_KEY" \
+    "$VERSITYGW_BIN" --port ":$S3_PORT" --region us-east-1 \
+    --cert "$MINIO_CERTSDIR/public.crt" --key "$MINIO_CERTSDIR/private.key" \
+    posix "$S3_DATADIR" 0<&- >"$BINARY_DIR/tests/$TEST_NAME/server.log" 2>&1 &
+  S3_SERVER_PID=$!
+  echo "versitygw PID $S3_SERVER_PID, trying $S3_URL (attempt $ATTEMPT)"
+
+  IDX=0
+  while kill -0 "$S3_SERVER_PID" 2>/dev/null; do
+    if s3_curl -X PUT "$S3_URL/$BUCKET_NAME" -o /dev/null 2>/dev/null; then
+      break 2
+    fi
+    IDX=$((IDX+1))
+    if [ $IDX -ge 60 ]; then
+      echo "S3 server did not start within 30 seconds - failing"
+      cat "$BINARY_DIR/tests/$TEST_NAME/server.log"
+      kill "$S3_SERVER_PID"
+      exit 1
+    fi
+    sleep 0.5
+  done
+  if ! kill -0 "$S3_SERVER_PID" 2>/dev/null; then
+    echo "versitygw exited on port $S3_PORT; retrying on another port"
+    cat "$BINARY_DIR/tests/$TEST_NAME/server.log"
+    S3_SERVER_PID=
   fi
 done
-MINIO_URL=https://$(hostname):$MINIO_URL
-echo "Minio API server started on $MINIO_URL"
+if [ -z "$S3_SERVER_PID" ]; then
+  echo "Failed to start the S3 server"
+  exit 1
+fi
+echo "S3 server started on $S3_URL with bucket $BUCKET_NAME"
 
 cat > "$BINARY_DIR/tests/$TEST_NAME/setup.sh" <<EOF
-MINIO_URL=$MINIO_URL
-MINIO_PID=$MINIO_PID
+S3_URL=$S3_URL
+S3_SERVER_PID=$S3_SERVER_PID
 ACCESS_KEY_FILE=$RUNDIR/access_key
 SECRET_KEY_FILE=$RUNDIR/secret_key
 X509_CA_FILE=$MINIO_CERTSDIR/CAs/tlsca.pem
 EOF
 echo "Test environment written to $BINARY_DIR/tests/$TEST_NAME/setup.sh"
 
-echo "minio logs are available at $BINARY_DIR/tests/$TEST_NAME/server.log"
-
-echo "Starting configuration of minio"
-
-"$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" alias set adminminio "$MINIO_URL" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
-"$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" admin user add adminminio "$MINIO_USER" "$MINIO_PASSWORD"
-"$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" alias set userminio "$MINIO_URL" "$MINIO_USER" "$MINIO_PASSWORD"
-"$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" admin policy attach adminminio readwrite --user "$MINIO_USER"
-"$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" mb userminio/test-bucket
-if [ $? -ne 0 ]; then
-  echo "Failed to create test bucket in minio server"
-  exit 1
-fi
+echo "S3 server logs are available at $BINARY_DIR/tests/$TEST_NAME/server.log"
 
 echo "Hello, World" > "$RUNDIR/hello_world.txt"
-"$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" cp "$RUNDIR/hello_world.txt" userminio/test-bucket/hello_world.txt
-"$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" cp "$RUNDIR/hello_world.txt" userminio/test-bucket/hello_world2.txt
+for NAME in hello_world.txt hello_world2.txt; do
+  if ! s3_curl -T "$RUNDIR/hello_world.txt" "$S3_URL/$BUCKET_NAME/$NAME" -o /dev/null; then
+    echo "Failed to upload $NAME to the S3 server"
+    exit 1
+  fi
+done
 
 IDX=0
 COUNT=25
@@ -207,7 +218,7 @@ while [ $IDX -ne $COUNT ]; do
     echo "Failed to create random file to upload"
     exit 1
   fi
-  if ! "$MC_BIN" --insecure --config-dir "$MINIO_CLIENTDIR" cp "$RUNDIR/test_file" "userminio/test-bucket/test_file_$IDX.random" > /dev/null; then
+  if ! s3_curl -T "$RUNDIR/test_file" "$S3_URL/$BUCKET_NAME/test_file_$IDX.random" -o /dev/null; then
     echo "Failed to upload random file to S3 instance"
     exit 1
   fi
@@ -219,7 +230,6 @@ done
 ####
 
 export XROOTD_CONFIG="$XROOTD_CONFIGDIR/xrootd.cfg"
-BUCKET_NAME=test-bucket
 cat > "$XROOTD_CONFIG" <<EOF
 
 all.trace    all
@@ -256,8 +266,8 @@ s3.trace debug
 s3.begin
 s3.path_name /test
 s3.bucket_name $BUCKET_NAME
-s3.service_url $MINIO_URL
-s3.service_name $(hostname)
+s3.service_url $S3_URL
+s3.service_name $S3_HOST
 s3.url_style path
 s3.region us-east-1
 s3.access_key_file $XROOTD_CONFIGDIR/access_key
@@ -273,8 +283,8 @@ filter.glob /test2/hello_world.*
 s3.begin
 s3.path_name /test2
 s3.bucket_name $BUCKET_NAME
-s3.service_url $MINIO_URL
-s3.service_name $(hostname)
+s3.service_url $S3_URL
+s3.service_name $S3_HOST
 s3.url_style path
 s3.region us-east-1
 s3.access_key_file $XROOTD_CONFIGDIR/access_key
@@ -287,8 +297,8 @@ cat > $XROOTD_CONFIGDIR/authdb <<EOF
 u * / lr
 EOF
 
-echo "$MINIO_USER" > $XROOTD_CONFIGDIR/access_key
-echo "$MINIO_PASSWORD" > $XROOTD_CONFIGDIR/secret_key
+echo "$S3_ACCESS_KEY" > $XROOTD_CONFIGDIR/access_key
+echo "$S3_SECRET_KEY" > $XROOTD_CONFIGDIR/secret_key
 
 export X509_CERT_FILE=$MINIO_CERTSDIR/CAs/tlsca.pem
 if [ "$VALGRIND" -eq 1 ]; then

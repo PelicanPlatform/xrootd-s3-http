@@ -17,8 +17,8 @@
  ***************************************************************/
 
 //
-// The tests in this file are meant to work with the minio-based fixture,
-// meaning no internet connectivity is needed to run them.
+// The tests in this file are meant to work with the S3 server fixture
+// (versitygw), meaning no internet connectivity is needed to run them.
 //
 
 #include "../src/S3Commands.hh"
@@ -39,7 +39,7 @@
 
 std::once_flag g_init_once;
 std::string g_ca_file;
-std::string g_minio_url;
+std::string g_s3_url;
 std::string g_bucket_name;
 std::string g_access_key_file;
 std::string g_secret_key_file;
@@ -67,8 +67,8 @@ void parseEnvFile(const std::string &fname) {
 		if (key == "X509_CA_FILE") {
 			g_ca_file = val;
 			setenv("X509_CERT_FILE", g_ca_file.c_str(), 1);
-		} else if (key == "MINIO_URL") {
-			g_minio_url = val;
+		} else if (key == "S3_URL") {
+			g_s3_url = val;
 		} else if (key == "BUCKET_NAME") {
 			g_bucket_name = val;
 		} else if (key == "ACCESS_KEY_FILE") {
@@ -113,7 +113,7 @@ s3.region           us-east-1
 s3.bucket_name      )" +
 			   g_bucket_name + R"(
 s3.service_url      )" +
-			   g_minio_url + R"(
+			   g_s3_url + R"(
 s3.url_style        path
 s3.end
 	)";
@@ -123,6 +123,27 @@ s3.end
 	std::unique_ptr<S3FileSystem> GetFS() {
 		return std::unique_ptr<S3FileSystem>(
 			new S3FileSystem(&m_log, m_configfn.c_str(), nullptr));
+	}
+
+	// Uploads `size` bytes of 'a' to `name`, for layouts that AWS accepts but
+	// that a server keeping objects as files (such as versitygw) cannot
+	// represent.  Returns false if the server refused the upload, in which case
+	// the caller should skip: the layout under test cannot exist there.
+	bool WriteIfServerAllows(S3FileSystem &fs, const std::string &name,
+							 size_t size) {
+		std::unique_ptr<XrdOssDF> fh(fs.newFile());
+		EXPECT_TRUE(fh);
+		XrdOucEnv env;
+		env.Put("oss.asize", std::to_string(size).c_str());
+		EXPECT_EQ(fh->Open(name.c_str(), O_CREAT | O_WRONLY, 0755, env), 0);
+		std::string data(size, 'a');
+		auto rv = fh->Write(data.data(), 0, data.size());
+		if (rv == -EIO) {
+			return false;
+		}
+		EXPECT_EQ(rv, static_cast<ssize_t>(size));
+		EXPECT_EQ(fh->Close(), 0);
+		return true;
 	}
 
 	void WritePattern(const std::string &name, const off_t writeSize,
@@ -458,16 +479,23 @@ TEST_F(FileSystemS3Fixture, NestedDir) {
 	ASSERT_EQ(buf.st_mode & S_IFDIR, S_IFDIR);
 }
 
-TEST_F(FileSystemS3Fixture, InvalidObject) {
-	// Test various configurations of S3 buckets that lead
-	// to undefined situations in our filesystem-like translation,
-	// just to ensure we have our specified behavior.
+// The InvalidObject tests cover S3 bucket layouts that lead to undefined
+// situations in our filesystem-like translation, just to ensure we have our
+// specified behavior.
+
+TEST_F(FileSystemS3Fixture, InvalidObjectNestedInsideObject) {
 	XrdSysLogger log;
 	S3FileSystem fs(&log, m_configfn.c_str(), nullptr);
 
-	// Object nested "inside" a directory.
+	// Object nested "inside" another object.
 	WritePattern("/test/nested/foo", 1'024, 'a', 1'024, true);
-	WritePattern("/test/nested/foo/foo.txt", 1'024, 'a', 1'024, true);
+
+	// AWS (and MinIO) store both keys, but a server that keeps objects as
+	// files cannot: "foo" would have to be both a file and a directory.
+	if (!WriteIfServerAllows(fs, "/test/nested/foo/foo.txt", 1'024)) {
+		GTEST_SKIP() << "The S3 server cannot store an object under a key "
+						"that is also an object";
+	}
 
 	struct stat buf;
 	ASSERT_EQ(fs.Stat("/test/nested/foo", &buf, 0, nullptr), 0);
@@ -477,9 +505,19 @@ TEST_F(FileSystemS3Fixture, InvalidObject) {
 	ASSERT_EQ(fs.Stat("/test/nested/foo/foo.txt", &buf, 0, nullptr), 0);
 	ASSERT_EQ(buf.st_mode & S_IFREG, S_IFREG);
 	ASSERT_EQ(buf.st_size, 1'024);
+}
 
-	// Object with a trailing slash in name
-	WritePattern("/test/trailing/", 1'024, 'a', 1'024, true);
+TEST_F(FileSystemS3Fixture, InvalidObjectTrailingSlash) {
+	XrdSysLogger log;
+	S3FileSystem fs(&log, m_configfn.c_str(), nullptr);
+
+	// Object with a trailing slash in name.  A server that keeps objects as
+	// files stores such a key as a directory, so it refuses one with data.
+	if (!WriteIfServerAllows(fs, "/test/trailing/", 1'024)) {
+		GTEST_SKIP() << "The S3 server cannot store data under a key ending "
+						"in a slash";
+	}
+	struct stat buf;
 	ASSERT_EQ(fs.Stat("/test/trailing/", &buf, 0, nullptr), -ENOENT);
 }
 
