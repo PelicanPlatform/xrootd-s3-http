@@ -20,12 +20,12 @@ fi
 . "$BINARY_DIR/tests/$TEST_NAME/setup.sh"
 
 
-if [ -z "$MINIO_PID" ]; then
-  echo "\$MINIO_PID environment variable is not set; cannot tear down process"
+if [ -z "$S3_SERVER_PID" ]; then
+  echo "\$S3_SERVER_PID environment variable is not set; cannot tear down process"
   exit 1
 fi
 
-kill "$MINIO_PID"
+kill "$S3_SERVER_PID"
 
 if [ ! -z "$XROOTD_PID" ]; then
   kill "$XROOTD_PID"

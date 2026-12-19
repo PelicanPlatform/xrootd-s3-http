@@ -5,6 +5,7 @@ project( xrootd-http/s3 )
 option( XROOTD_PLUGINS_EXTERNAL_GTEST "Use an external/pre-installed copy of GTest" OFF )
 option( VALGRIND "Run select unit tests under valgrind" OFF )
 option( ENABLE_ASAN "Build the plugin with the address sanitizer" OFF )
+option( REQUIRE_S3_SERVER "Fail configuration, rather than skip the S3 tests, when no S3 test server (versitygw) is found" OFF )
 
 set( CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake )
 if( "${CMAKE_BUILD_TYPE}" STREQUAL "" )
