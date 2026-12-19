@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <string>
 
@@ -259,4 +260,18 @@ int parse_path(const std::string &storagePrefixStr, const char *pathStr,
 
 	object = obj_path.string();
 	return 0;
+}
+
+bool parseHttpDate(const std::string &value, time_t &result) {
+	struct tm t = {};
+	const char *eos = strptime(value.c_str(), "%a, %d %b %Y %T GMT", &t);
+	if (eos != value.c_str() + value.size()) {
+		return false;
+	}
+	auto epoch = timegm(&t);
+	if (epoch == -1) {
+		return false;
+	}
+	result = epoch;
+	return true;
 }

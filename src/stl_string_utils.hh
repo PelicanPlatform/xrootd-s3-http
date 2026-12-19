@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <ctime>
 #include <string>
 
 #ifndef CHECK_PRINTF_FORMAT
@@ -61,3 +62,12 @@ void trimslashes(std::string &path);
 
 int parse_path(const std::string &storagePrefixStr, const char *path,
 			   std::string &object);
+
+// Parse an HTTP date in the IMF-fixdate form RFC 9110 requires
+// (e.g. "Sun, 06 Nov 1994 08:49:37 GMT") into seconds since the epoch.
+// Returns false, leaving `result` untouched, if the text is not in that form.
+//
+// The zone is matched as the literal "GMT" rather than with strptime's %Z:
+// on macOS and the BSDs, %Z converts the parsed fields to local time, which
+// would offset the result by the local UTC offset.
+bool parseHttpDate(const std::string &value, time_t &result);
