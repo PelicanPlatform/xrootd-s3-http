@@ -433,10 +433,35 @@ bool PoscFileSystem::InBypassPrefix(const std::filesystem::path &path) const {
 	return false;
 }
 
+// Turn a user name into a single path component, so a staging file always
+// lands in a per-user directory directly under the POSC directory.  Appended
+// as is, a name of ".." would name the POSC directory's parent, a "/" would
+// add levels, and a leading "/" would replace the path.  Escaping '%' as well
+// keeps the mapping one-to-one.
+static std::string UserDirComponent(const char *name) {
+	std::string out;
+	for (const char *c = name; *c; c++) {
+		if (*c == '/') {
+			out += "%2F";
+		} else if (*c == '%') {
+			out += "%25";
+		} else {
+			out += *c;
+		}
+	}
+	if (out == ".") {
+		return "%2E";
+	}
+	if (out == "..") {
+		return "%2E%2E";
+	}
+	return out;
+}
+
 std::string PoscFileSystem::GeneratePoscFile(const char *path, XrdOucEnv &env) {
 	std::filesystem::path posc_filename = m_posc_dir;
 	if (env.secEnv() && env.secEnv()->name && (*env.secEnv()->name) != '\0') {
-		posc_filename /= env.secEnv()->name;
+		posc_filename /= UserDirComponent(env.secEnv()->name);
 	} else {
 		posc_filename /= "anonymous";
 	}
