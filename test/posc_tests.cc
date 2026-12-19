@@ -21,6 +21,7 @@
 
 #include <XrdOss/XrdOssDefaultSS.hh>
 #include <XrdOuc/XrdOucEnv.hh>
+#include <XrdSec/XrdSecEntity.hh>
 #include <XrdSys/XrdSysLogger.hh>
 #include <XrdVersion.hh>
 
@@ -28,6 +29,8 @@
 
 #include <chrono>
 #include <fcntl.h>
+#include <filesystem>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -329,6 +332,34 @@ TEST_F(TestPosc, RenameIntoPoscDirRefused) {
 	ASSERT_EQ(victim->Close(), 0);
 	EXPECT_EQ(m_posc_fs->Stat("/victim.txt", &sb, 0, &m_env), 0);
 	EXPECT_EQ(sb.st_size, 6) << "Committed upload is not the victim's data";
+}
+
+// The staging file goes in a per-user directory named for the client's user
+// name.  Whatever the name, that directory is directly under the POSC
+// directory, and distinct names get distinct directories.
+TEST_F(TestPosc, UserNameCannotEscapePoscDir) {
+	std::set<std::string> dirs;
+	for (const char *name :
+		 {"..", ".", "../escape", "a/b", "a%2Fb", "/abs", "plain"}) {
+		XrdSecEntity entity;
+		entity.name = const_cast<char *>(name);
+		XrdOucEnv env(nullptr, 0, &entity);
+
+		std::unique_ptr<XrdOssDF> fp(m_posc_fs->newFile());
+		ASSERT_NE(fp, nullptr);
+		auto rv = fp->Open("/user_name_test.txt", O_CREAT | O_RDWR, 0644, env);
+		ASSERT_EQ(rv, 0) << "user " << name << ": " << strerror(-rv);
+		auto pfp = dynamic_cast<PoscFile *>(fp.get());
+		ASSERT_NE(pfp, nullptr);
+		auto staged = std::filesystem::path(pfp->GetPoscFilename());
+		auto user_dir = staged.lexically_normal().parent_path();
+		EXPECT_EQ(user_dir.parent_path(), std::filesystem::path("/posc_test"))
+			<< "user " << name << " staged at " << staged;
+		dirs.insert(user_dir.string());
+		entity.name = nullptr;
+		ASSERT_EQ(fp->Close(), 0);
+	}
+	EXPECT_EQ(dirs.size(), 7u) << "distinct user names share a directory";
 }
 
 // Test fixture with a bypass prefix configured
