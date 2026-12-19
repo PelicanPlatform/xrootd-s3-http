@@ -96,7 +96,8 @@ int S3File::Open(const char *path, int Oflag, mode_t Mode, XrdOucEnv &env) {
 		m_log.Log(LogMask::Warning, "Open", "File already open:", path);
 		return -EBADF;
 	}
-	if (Oflag & O_CREAT) {
+	// XrdOfs opens with O_TRUNC and no O_CREAT after Create(), a no-op here.
+	if (Oflag & (O_CREAT | O_TRUNC)) {
 		m_log.Log(LogMask::Info, "Open", "File opened for creation:", path);
 		m_create = true;
 	}
@@ -272,6 +273,9 @@ ssize_t S3File::Write(const void *buffer, off_t offset, size_t size) {
 				std::string_view(static_cast<const char *>(buffer), size))) {
 			m_log.Log(LogMask::Warning, "Write",
 					  "Failed to create small object");
+			// Mark the file failed, so Close does not then replace the object
+			// with an empty one.
+			m_write_offset = -1;
 			return -EIO;
 		} else {
 			m_write_offset += size;
@@ -610,8 +614,11 @@ int S3File::Close(long long *retsz) {
 	m_is_open = false;
 
 	// If we opened the object in create mode but did not actually write
-	// anything, make a quick zero-length file.
-	if (m_create && !m_write_offset) {
+	// anything, make a quick zero-length file -- unless the client declared
+	// a non-zero size (oss.asize): then nothing written means the upload
+	// was cut short, and replacing the object with an empty one would
+	// destroy the existing data.
+	if (m_create && !m_write_offset && m_object_size <= 0) {
 		AmazonS3Upload upload(m_ai, m_object, m_log);
 		if (!upload.SendRequest("")) {
 			m_log.Log(LogMask::Warning, "Close",
