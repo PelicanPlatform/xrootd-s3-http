@@ -333,6 +333,28 @@ TEST_F(FileSystemS3Fixture, OpenWriteNoTruncKeepsObject) {
 	ASSERT_EQ(buf.st_size, 26);
 }
 
+// An upload that declares its size but is cut short before any data arrives
+// must leave an existing object alone, not replace it with an empty one.
+TEST_F(FileSystemS3Fixture, TruncOpenAbortedUploadKeepsObject) {
+	WritePattern("/test/aborted_upload.txt", 26, 'a', 26, true);
+
+	XrdSysLogger log;
+	S3FileSystem fs(&log, m_configfn.c_str(), nullptr);
+
+	std::unique_ptr<XrdOssDF> fh(fs.newFile());
+	ASSERT_TRUE(fh);
+
+	XrdOucEnv env;
+	env.Put("oss.asize", "26");
+	ASSERT_EQ(fh->Open("/test/aborted_upload.txt", O_RDWR | O_TRUNC, 0755, env),
+			  0);
+	fh->Close();
+
+	struct stat buf;
+	ASSERT_EQ(fs.Stat("/test/aborted_upload.txt", &buf, 0, nullptr), 0);
+	ASSERT_EQ(buf.st_size, 26);
+}
+
 // Upload larger - two chunks.
 TEST_F(FileSystemS3Fixture, UploadTwoChunks) {
 	WritePattern("/test/write_two_chunks.txt", 1'024 + 42, 'a', 1'024, true);
