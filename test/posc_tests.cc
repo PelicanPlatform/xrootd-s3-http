@@ -298,6 +298,39 @@ TEST_F(TestPosc, AutoCreateParentDir) {
 	ASSERT_TRUE(S_ISREG(sb.st_mode)) << "Path should be a regular file";
 }
 
+// A rename may not target the POSC directory.  Otherwise a client allowed to
+// write elsewhere could replace another client's in-progress upload, and that
+// upload's commit would then publish the replacement at its destination.
+TEST_F(TestPosc, RenameIntoPoscDirRefused) {
+	std::unique_ptr<XrdOssDF> victim(m_posc_fs->newFile());
+	ASSERT_NE(victim, nullptr);
+	auto rv = victim->Open("/victim.txt", O_CREAT | O_RDWR, 0644, m_env);
+	ASSERT_EQ(rv, 0) << "Failed to open file: " << strerror(-rv);
+	auto pfp = dynamic_cast<PoscFile *>(victim.get());
+	ASSERT_NE(pfp, nullptr);
+	auto posc_filename = pfp->GetPoscFilename();
+	ASSERT_FALSE(posc_filename.empty());
+	ASSERT_EQ(victim->Write("victim", 0, 6), 6);
+
+	std::unique_ptr<XrdOssDF> other(m_posc_fs->newFile());
+	ASSERT_NE(other, nullptr);
+	rv = other->Open("/other.txt", O_CREAT | O_RDWR, 0644, m_env);
+	ASSERT_EQ(rv, 0) << "Failed to open file: " << strerror(-rv);
+	ASSERT_EQ(other->Write("intruder", 0, 8), 8);
+	ASSERT_EQ(other->Close(), 0);
+
+	EXPECT_EQ(
+		m_posc_fs->Rename("/other.txt", posc_filename.c_str(), &m_env, &m_env),
+		-ENOENT);
+	struct stat sb;
+	EXPECT_EQ(m_posc_fs->Stat("/other.txt", &sb, 0, &m_env), 0)
+		<< "Refused rename must leave the source in place";
+
+	ASSERT_EQ(victim->Close(), 0);
+	EXPECT_EQ(m_posc_fs->Stat("/victim.txt", &sb, 0, &m_env), 0);
+	EXPECT_EQ(sb.st_size, 6) << "Committed upload is not the victim's data";
+}
+
 // Test fixture with a bypass prefix configured
 class TestPoscBypass : public TestPosc {
   protected:
