@@ -28,6 +28,7 @@
 #include <XrdVersion.hh>
 
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -41,9 +42,21 @@
 
 using namespace XrdHTTPServer;
 
+namespace {
+
+// The scheme and authority of a URL ("https://host:port"), which identify
+// the server it names.
+std::string ServerOf(const std::string &url) {
+	auto scheme = url.find("://");
+	auto start = scheme == std::string::npos ? 0 : scheme + 3;
+	return url.substr(0, url.find('/', start));
+}
+
+} // namespace
+
 HTTPFileSystem::HTTPFileSystem(XrdSysLogger *lp, const char *configfn,
 							   XrdOucEnv * /*envP*/)
-	: m_log(lp, "httpserver_"), m_token("", &m_log) {
+	: m_log(lp, "httpserver_") {
 	m_log.Say("------ Initializing the HTTP filesystem plugin.");
 	if (!Config(lp, configfn)) {
 		throw std::runtime_error("Failed to configure HTTP filesystem plugin.");
@@ -75,8 +88,6 @@ bool HTTPFileSystem::handle_required_config(const std::string &name_from_config,
 }
 
 bool HTTPFileSystem::Config(XrdSysLogger *lp, const char *configfn) {
-	m_remote_flavor = "auto";
-
 	XrdOucEnv myEnv;
 	XrdOucGatherConf httpserver_conf("httpserver.", &m_log);
 	int result;
@@ -86,100 +97,126 @@ bool HTTPFileSystem::Config(XrdSysLogger *lp, const char *configfn) {
 		return false;
 	}
 
-	std::string attribute;
-	std::string token_file;
-
 	m_log.setMsgMask(0);
 
-	while (httpserver_conf.GetLine()) {
-		auto attribute = httpserver_conf.GetToken();
-		if (!strcmp(attribute, "httpserver.trace")) {
-			if (!XrdHTTPServer::ConfigLog(httpserver_conf, m_log)) {
-				m_log.Emsg("Config", "Failed to configure the log level");
-			}
-			continue;
+	std::vector<ExportSettings> exports;
+	auto handle_global = [&](const char *attribute) {
+		if (strcmp(attribute, "httpserver.trace")) {
+			return false;
 		}
-
-		auto value = httpserver_conf.GetToken();
-		if (!value) {
-			continue;
+		if (!XrdHTTPServer::ConfigLog(httpserver_conf, m_log)) {
+			m_log.Emsg("Config", "Failed to configure the log level");
 		}
+		return true;
+	};
+	if (!GatherExportSettings(httpserver_conf, "httpserver", m_log,
+							  handle_global, exports)) {
+		return false;
+	}
+	for (const auto &settings : exports) {
+		if (!AddExport(settings)) {
+			return false;
+		}
+	}
 
+	// For the "auto" flavor, probe each remote server once at startup so the
+	// first directory listing does not pay the OPTIONS round-trip.  Exports
+	// on a server already probed here probe on their first listing instead,
+	// so an unreachable server delays startup once, not once per export.  A
+	// failure is non-fatal: the flavor stays unknown and is re-probed lazily.
+	std::set<std::string> probed;
+	for (const auto &entry : m_exports) {
+		auto &exp = *entry.second;
+		if (exp.getRemoteFlavor() == "auto" &&
+			probed.insert(ServerOf(exp.getHostUrl())).second) {
+			exp.maybeProbeFlavor();
+		}
+	}
+	return true;
+}
+
+bool HTTPFileSystem::AddExport(const ExportSettings &settings) {
+	std::string host_name, host_url, url_base, storage_prefix, token_file;
+	std::string remote_flavor = "auto";
+	for (const auto &[attribute, value] : settings) {
 		if (!handle_required_config(attribute, "httpserver.host_name", value,
-									http_host_name) ||
+									host_name) ||
 			!handle_required_config(attribute, "httpserver.host_url", value,
-									http_host_url) ||
+									host_url) ||
 			!handle_required_config(attribute, "httpserver.url_base", value,
-									m_url_base) ||
+									url_base) ||
 			!handle_required_config(attribute, "httpserver.remote_flavor",
-									value, m_remote_flavor) ||
+									value, remote_flavor) ||
 			!handle_required_config(attribute, "httpserver.storage_prefix",
-									value, m_storage_prefix) ||
+									value, storage_prefix) ||
 			!handle_required_config(attribute, "httpserver.token_file", value,
 									token_file)) {
 			return false;
 		}
 	}
 
-	if (m_url_base.empty()) {
-		if (http_host_name.empty()) {
+	if (url_base.empty()) {
+		if (host_name.empty()) {
 			m_log.Emsg("Config", "httpserver.host_name not specified; this or "
 								 "httpserver.url_base are required");
 			return false;
 		}
-		if (http_host_url.empty()) {
+		if (host_url.empty()) {
 			m_log.Emsg("Config", "httpserver.host_url not specified; this or "
 								 "httpserver.url_base are required");
 			return false;
 		}
 	}
 
-	if (m_remote_flavor != "http" && m_remote_flavor != "webdav" &&
-		m_remote_flavor != "auto") {
+	if (remote_flavor != "http" && remote_flavor != "webdav" &&
+		remote_flavor != "auto") {
 		m_log.Emsg("Config", "Invalid httpserver.remote_flavor specified; "
 							 "must be one of: 'http', 'webdav', or 'auto'");
 		return false;
 	}
 
-	if (!token_file.empty()) {
-		m_token = TokenFile(token_file, &m_log);
+	// Without a storage prefix, an export configured by host name serves the
+	// paths under /<host_name>, and one configured by URL base serves every
+	// path.
+	auto path_prefix =
+		NormalizeExportPrefix(!storage_prefix.empty() ? storage_prefix
+							  : url_base.empty()	  ? host_name
+													  : "");
+	auto exp = std::make_unique<HTTPExport>(
+		m_log, path_prefix, url_base.empty() ? host_url : url_base,
+		remote_flavor, token_file);
+	if (!m_exports.Add(path_prefix, std::move(exp))) {
+		m_log.Emsg("Config", "More than one export serves the prefix",
+				   path_prefix.empty() ? "/" : path_prefix.c_str());
+		return false;
 	}
-
-	// For the "auto" flavor, probe the remote once at startup so the first
-	// directory listing does not pay the OPTIONS round-trip.  A failure here
-	// (e.g. the remote is not yet reachable) is non-fatal: the flavor stays
-	// unknown and is re-probed lazily on the next listing.
-	if (m_remote_flavor == "auto") {
-		maybeProbeFlavor();
-	}
-
 	return true;
 }
 
-RemoteFlavor HTTPFileSystem::detectRemoteFlavor() {
-	std::string hostUrl =
-		!getHTTPUrlBase().empty() ? getHTTPUrlBase() : getHTTPHostUrl();
-
-	HTTPOptions options(hostUrl, "", m_log, &m_token);
+RemoteFlavor HTTPExport::detectRemoteFlavor() {
+	HTTPOptions options(m_host_url, "", m_log, &m_token);
 	if (!options.SendRequest()) {
 		m_log.Log(LogMask::Warning, "HTTPFileSystem",
-				  "OPTIONS probe of remote failed; directory-listing flavor "
-				  "remains undetermined");
+				  "OPTIONS probe failed; directory-listing flavor remains "
+				  "undetermined for",
+				  m_host_url.c_str());
 		return RemoteFlavor::Unknown;
 	}
 
 	if (options.SupportsPropfind()) {
 		m_log.Log(LogMask::Info, "HTTPFileSystem",
-				  "Remote advertises WebDAV; using PROPFIND for listings");
+				  "Using PROPFIND for listings; WebDAV advertised by",
+				  m_host_url.c_str());
 		return RemoteFlavor::Webdav;
 	}
 
 	m_log.Log(LogMask::Info, "HTTPFileSystem",
-			  "Remote does not advertise WebDAV; using HTML for listings");
+			  "Using HTML for listings; WebDAV not advertised by",
+			  m_host_url.c_str());
 	return RemoteFlavor::Http;
 }
 
-void HTTPFileSystem::maybeProbeFlavor() {
+void HTTPExport::maybeProbeFlavor() {
 	if (m_resolved_flavor.load() != RemoteFlavor::Unknown) {
 		return;
 	}
@@ -203,7 +240,7 @@ void HTTPFileSystem::maybeProbeFlavor() {
 	}
 }
 
-RemoteFlavor HTTPFileSystem::getResolvedFlavor() {
+RemoteFlavor HTTPExport::getResolvedFlavor() {
 	if (m_remote_flavor == "http") {
 		return RemoteFlavor::Http;
 	}
@@ -245,13 +282,7 @@ int HTTPFileSystem::Create(const char *tid, const char *path, mode_t mode,
 						   XrdOucEnv &env, int opts) {
 	// Is path valid?
 	std::string object;
-	std::string hostname = this->getHTTPHostName();
-	int rv = parse_path(hostname, path, object);
-	if (rv != 0) {
-		return rv;
-	}
-
-	return 0;
+	return ResolvePath(path, object) ? 0 : -ENOENT;
 }
 
 int HTTPFileSystem::Mkdir(const char *path, mode_t mode, int mkpath,
@@ -260,20 +291,20 @@ int HTTPFileSystem::Mkdir(const char *path, mode_t mode, int mkpath,
 
 	// Validate and translate the incoming path into the remote object name.
 	std::string object;
-	if (parse_path(getStoragePrefix(), path, object) != 0) {
-		m_log.Emsg("Mkdir", "Failed to parse path:", path);
-		return -EINVAL;
+	auto exp = ResolvePath(path, object);
+	if (!exp) {
+		m_log.Emsg("Mkdir", "No export serves path:", path);
+		return -ENOENT;
 	}
 
-	std::string hostUrl =
-		!getHTTPUrlBase().empty() ? getHTTPUrlBase() : getHTTPHostUrl();
+	const auto &hostUrl = exp->getHostUrl();
 	m_log.Log(LogMask::Debug, "Mkdir", "Object:", object.c_str());
 	m_log.Log(LogMask::Debug, "Mkdir", "Host URL:", hostUrl.c_str());
 
 	// Issue a WebDAV MKCOL against the remote server.  XRootD's XrdHttp
 	// creates any missing intermediate parents itself, so the `mkpath`
 	// argument requires no special handling here.
-	HTTPMkcol mkcolCommand(hostUrl, object, m_log, &m_token);
+	HTTPMkcol mkcolCommand(hostUrl, object, m_log, exp->getToken());
 	if (!mkcolCommand.SendRequest()) {
 		// A 405 (Method Not Allowed) from MKCOL means a non-collection
 		// resource already exists at this path; surface that as EEXIST so
@@ -301,16 +332,16 @@ int HTTPFileSystem::Unlink(const char *path, int Opts, XrdOucEnv *env) {
 	}
 
 	std::string object;
-	if (parse_path(getStoragePrefix(), path, object) != 0) {
-		m_log.Emsg("Unlink", "Failed to parse path:", path);
-		return -EIO;
+	auto exp = ResolvePath(path, object);
+	if (!exp) {
+		m_log.Emsg("Unlink", "No export serves path:", path);
+		return -ENOENT;
 	}
 	// delete the file
-	std::string hostUrl =
-		!getHTTPUrlBase().empty() ? getHTTPUrlBase() : getHTTPHostUrl();
+	const auto &hostUrl = exp->getHostUrl();
 	m_log.Log(LogMask::Debug, "Unlink", "Object:", object.c_str());
 	m_log.Log(LogMask::Debug, "Unlink", "Host URL:", hostUrl.c_str());
-	HTTPDelete deleteCommand(hostUrl, object, m_log, &m_token);
+	HTTPDelete deleteCommand(hostUrl, object, m_log, exp->getToken());
 	if (!deleteCommand.SendRequest()) {
 		return HTTPRequest::HandleHTTPError(deleteCommand, m_log, "DELETE",
 											object.c_str());

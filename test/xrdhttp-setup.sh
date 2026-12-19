@@ -233,6 +233,25 @@ XROOTD_HTTPSERVER_CONFIG_AUTO="$XROOTD_CONFIGDIR/xrootd-httpserver-auto.cfg"
 sed 's/^httpserver.remote_flavor .*/httpserver.remote_flavor auto/' \
 	"$XROOTD_HTTPSERVER_CONFIG" > "$XROOTD_HTTPSERVER_CONFIG_AUTO"
 
+# Two exports on the same server, each serving a different directory under
+# its own prefix and listing it with a different flavor.
+XROOTD_HTTPSERVER_CONFIG_MULTI="$XROOTD_CONFIGDIR/xrootd-httpserver-multi.cfg"
+cat > "$XROOTD_HTTPSERVER_CONFIG_MULTI" <<EOF
+httpserver.trace all
+httpserver.remote_flavor http
+
+httpserver.begin
+httpserver.storage_prefix /first
+httpserver.url_base ${XROOTD_URL}testdir
+httpserver.end
+
+httpserver.begin
+httpserver.storage_prefix /second
+httpserver.url_base ${XROOTD_URL}listdir
+httpserver.remote_flavor webdav
+httpserver.end
+EOF
+
 cat > "$BINARY_DIR/tests/$TEST_NAME/setup.sh" <<EOF
 XROOTD_BIN=$XROOTD_BIN
 XROOTD_PID=$XROOTD_PID
@@ -241,6 +260,7 @@ X509_CA_FILE=$XROOTD_CONFIGDIR/tlsca.pem
 XROOTD_CFG=$XROOTD_HTTPSERVER_CONFIG
 XROOTD_CFG_WEBDAV=$XROOTD_HTTPSERVER_CONFIG_WEBDAV
 XROOTD_CFG_AUTO=$XROOTD_HTTPSERVER_CONFIG_AUTO
+XROOTD_CFG_MULTI=$XROOTD_HTTPSERVER_CONFIG_MULTI
 EOF
 
 echo "Test environment written to $BINARY_DIR/tests/$TEST_NAME/setup.sh"

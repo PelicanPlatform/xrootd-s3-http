@@ -243,6 +243,7 @@ int parse_path(const std::string &storagePrefixStr, const char *pathStr,
 	}
 
 	while (prefixComponents != storagePrefix.end() &&
+		   pathComponents != storagePath.end() &&
 		   *prefixComponents == *pathComponents) {
 		full /= *prefixComponents++;
 		prefix /= *pathComponents++;

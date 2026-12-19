@@ -208,7 +208,7 @@ std::string hrefToRelPath(const std::string &href) {
 } // namespace
 
 void HTTPDirectory::parseWebDAVToListing(const std::string &xmlContent,
-										 const std::string &requestObject) {
+										 const std::string &requestPath) {
 	m_remoteList.clear();
 
 	tinyxml2::XMLDocument doc;
@@ -218,7 +218,7 @@ void HTTPDirectory::parseWebDAVToListing(const std::string &xmlContent,
 		return;
 	}
 
-	const std::string base = trimSlashes(requestObject);
+	const std::string base = trimSlashes(requestPath);
 
 	std::vector<const tinyxml2::XMLElement *> responses;
 	collectByLocalName(doc.RootElement(), "response", responses);
@@ -319,9 +319,9 @@ int HTTPDirectory::Readdir(char *buff, int blen) {
 	}
 }
 
-int HTTPDirectory::listViaHTTP(const std::string &hostUrl,
+int HTTPDirectory::listViaHTTP(const HTTPExport &exp,
 							   const std::string &object) {
-	HTTPList list(hostUrl, object, m_log, m_oss.getToken());
+	HTTPList list(exp.getHostUrl(), object, m_log, exp.getToken());
 	m_log.Log(LogMask::Debug, "HTTPDirectory::listViaHTTP",
 			  "Requesting HTML directory listing for object:", object.c_str());
 	if (!list.SendRequest()) {
@@ -337,9 +337,9 @@ int HTTPDirectory::listViaHTTP(const std::string &hostUrl,
 	return 0;
 }
 
-int HTTPDirectory::listViaWebDAV(const std::string &hostUrl,
+int HTTPDirectory::listViaWebDAV(const HTTPExport &exp,
 								 const std::string &object) {
-	HTTPPropfind propfind(hostUrl, object, m_log, m_oss.getToken());
+	HTTPPropfind propfind(exp.getHostUrl(), object, m_log, exp.getToken());
 	m_log.Log(LogMask::Debug, "HTTPDirectory::listViaWebDAV",
 			  "Requesting WebDAV PROPFIND listing for object:", object.c_str());
 	if (!propfind.SendRequest("1")) {
@@ -358,45 +358,41 @@ int HTTPDirectory::listViaWebDAV(const std::string &hostUrl,
 		return 0;
 	}
 
-	parseWebDAVToListing(propfind.getResultString(), object);
+	// Hrefs in the response are paths on the server, which include the path
+	// of the export's URL as well as the object's name.
+	parseWebDAVToListing(propfind.getResultString(),
+						 hrefToRelPath(exp.getHostUrl()) + "/" + object);
 	return 0;
 }
 
 int HTTPDirectory::Opendir(const char *path, XrdOucEnv &env) {
 	m_log.Log(LogMask::Debug, "HTTPDirectory::Opendir", "Opendir called");
-	auto configured_hostUrl = m_oss.getHTTPHostUrl();
-	const auto &configured_url_base = m_oss.getHTTPUrlBase();
-	if (!configured_url_base.empty()) {
-		configured_hostUrl = configured_url_base;
-	}
-
 	//
 	// Check the path for validity.
 	//
 	std::string object;
-	int rv = parse_path(m_oss.getHTTPHostName(), path, object);
-
-	if (rv != 0) {
-		return rv;
+	auto exp = m_oss.ResolvePath(path, object);
+	if (!exp) {
+		return -ENOENT;
 	}
 
 	if (!m_remoteList.empty()) {
 		return 0;
 	}
 
-	RemoteFlavor flavor = m_oss.getResolvedFlavor();
+	RemoteFlavor flavor = exp->getResolvedFlavor();
 	if (flavor == RemoteFlavor::Http) {
-		return listViaHTTP(configured_hostUrl, object);
+		return listViaHTTP(*exp, object);
 	}
 
 	// WebDAV, or "auto" that has not resolved yet: optimistically try PROPFIND
 	// and, when the flavor is still unknown, fall back to an HTML listing if
 	// the server does not support WebDAV.
-	int listrv = listViaWebDAV(configured_hostUrl, object);
+	int listrv = listViaWebDAV(*exp, object);
 	if (listrv == -ENOTSUP && flavor == RemoteFlavor::Unknown) {
 		m_log.Log(LogMask::Info, "HTTPDirectory::Opendir",
 				  "Falling back to HTML directory listing");
-		return listViaHTTP(configured_hostUrl, object);
+		return listViaHTTP(*exp, object);
 	}
 	return listrv;
 }

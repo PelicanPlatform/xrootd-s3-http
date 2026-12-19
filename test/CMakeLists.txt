@@ -18,6 +18,8 @@ add_executable( posc-gtest posc_tests.cc ../src/shortfile.cc )
 add_executable( n2n-prefix-gtest n2n_prefix_tests.cc ../src/shortfile.cc )
 add_executable( deadlock-gtest deadlock_tests.cc )
 add_executable( acchttpcallout-gtest acchttpcallout_tests.cc )
+add_executable( export-config-gtest export_config_tests.cc )
+add_executable( globus-export-gtest globus_export_tests.cc )
 
 target_link_libraries(s3-gtest XrdS3Testing GTest::gtest_main Threads::Threads)
 target_link_libraries(s3-unit-test XrdS3Testing GTest::gtest_main Threads::Threads)
@@ -27,6 +29,8 @@ target_link_libraries(posc-gtest XrdOssPoscTesting GTest::gtest_main Threads::Th
 target_link_libraries(n2n-prefix-gtest XrdN2NPrefixTesting GTest::gtest_main Threads::Threads)
 target_link_libraries(deadlock-gtest XrdOssDeadlockTesting GTest::gtest_main Threads::Threads)
 target_link_libraries(acchttpcallout-gtest XrdAccHttpCalloutTesting GTest::gtest_main Threads::Threads)
+target_link_libraries(export-config-gtest XrdHTTPServerTesting GTest::gtest_main Threads::Threads)
+target_link_libraries(globus-export-gtest XrdOssGlobusTesting GTest::gtest_main Threads::Threads)
 
 gtest_add_tests(TARGET filter-gtest TEST_LIST filterUnitTests)
 
@@ -52,6 +56,14 @@ set_tests_properties(${deadlockUnitTests}
 gtest_add_tests(TARGET acchttpcallout-gtest TEST_LIST accHttpCalloutUnitTests)
 
 set_tests_properties(${accHttpCalloutUnitTests}
+  PROPERTIES
+    ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan-suppressions.txt"
+)
+
+gtest_add_tests(TARGET export-config-gtest TEST_LIST exportConfigUnitTests)
+gtest_add_tests(TARGET globus-export-gtest TEST_LIST globusExportUnitTests)
+
+set_tests_properties(${exportConfigUnitTests} ${globusExportUnitTests}
   PROPERTIES
     ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan-suppressions.txt"
 )

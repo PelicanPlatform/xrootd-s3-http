@@ -65,8 +65,7 @@ class GlobusMkdirRequest final : public HTTPRequest {
 
 GlobusFileSystem::GlobusFileSystem(XrdOss *oss, XrdSysLogger *lp,
 								   const char *configfn, XrdOucEnv *envP)
-	: XrdOssWrapper(*oss), m_oss(oss), m_log(lp, "globus_"),
-	  m_transfer_token("", nullptr) {
+	: XrdOssWrapper(*oss), m_oss(oss), m_log(lp, "globus_") {
 	m_log.Say("------ Initializing the Globus filesystem plugin.");
 
 	if (!Config(lp, configfn)) {
@@ -111,60 +110,93 @@ bool GlobusFileSystem::Config(XrdSysLogger *lp, const char *configfn) {
 		return false;
 	}
 
-	std::string attribute;
-	std::string transfer_token_file;
-	std::string endpoint_path;
-
 	m_log.setMsgMask(0);
 
-	while (globus_conf.GetLine()) {
-		attribute = globus_conf.GetToken();
-		if (!strcmp(attribute.c_str(), "globus.trace")) {
-			if (!XrdHTTPServer::ConfigLog(globus_conf, m_log)) {
-				m_log.Emsg("Config", "Failed to configure the log level");
-			}
-			continue;
+	std::vector<ExportSettings> exports;
+	auto handle_global = [&](const char *attribute) {
+		if (strcmp(attribute, "globus.trace")) {
+			return false;
 		}
-
-		auto value = globus_conf.GetToken();
-		if (!value) {
-			continue;
+		if (!XrdHTTPServer::ConfigLog(globus_conf, m_log)) {
+			m_log.Emsg("Config", "Failed to configure the log level");
 		}
+		return true;
+	};
+	if (!GatherExportSettings(globus_conf, "globus", m_log, handle_global,
+							  exports)) {
+		return false;
+	}
+	for (const auto &settings : exports) {
+		if (!AddExport(settings)) {
+			return false;
+		}
+	}
+	return true;
+}
 
+bool GlobusFileSystem::AddExport(const ExportSettings &settings) {
+	std::string endpoint_path, storage_prefix, transfer_url,
+		transfer_token_file;
+	for (const auto &[attribute, value] : settings) {
 		if (!handle_required_config(attribute, "globus.endpoint_path", value,
 									endpoint_path) ||
 			!handle_required_config(attribute, "globus.storage_prefix", value,
-									m_storage_prefix) ||
+									storage_prefix) ||
 			!handle_required_config(attribute, "globus.transfer_url_base",
-									value, m_transfer_url) ||
+									value, transfer_url) ||
 			!handle_required_config(attribute, "globus.transfer_token_file",
 									value, transfer_token_file)) {
 			return false;
 		}
 	}
-
-	// Build the complete URLs
-	m_endpoint_path = endpoint_path;
-	if (!m_transfer_url.empty() && !endpoint_path.empty()) {
-		// Strip the trailing slash from endpoint_path before embedding it in
-		// the URL template.  extractRelativePath() always returns a path that
-		// starts with '/', so concatenating a trailing slash here would produce
-		// a double-slash (e.g. "?path=//top_level_path/custom_path").  Globus
-		// interprets "?path=//" as the root path and returns a 200 instead of
-		// a 404, causing parent-directory existence checks to spuriously
-		// succeed.
-		std::string ep = endpoint_path;
-		if (!ep.empty() && ep.back() == '/') {
-			ep.pop_back();
-		}
-		m_transfer_url += "/%s?path=" + ep;
+	if (transfer_url.empty()) {
+		m_log.Emsg("Config", "globus.transfer_url_base not specified");
+		return false;
+	}
+	if (endpoint_path.empty()) {
+		m_log.Emsg("Config", "globus.endpoint_path not specified");
+		return false;
 	}
 
-	if (!transfer_token_file.empty()) {
-		m_transfer_token = TokenFile(transfer_token_file, &m_log);
+	auto prefix = NormalizeExportPrefix(storage_prefix);
+	if (!m_exports.Add(prefix, std::make_unique<GlobusExport>(
+								   m_log, prefix, endpoint_path, transfer_url,
+								   transfer_token_file))) {
+		m_log.Emsg("Config", "More than one export serves the prefix",
+				   prefix.empty() ? "/" : prefix.c_str());
+		return false;
 	}
-
 	return true;
+}
+
+GlobusExport::GlobusExport(XrdSysError &log, std::string storage_prefix,
+						   const std::string &endpoint_path,
+						   const std::string &transfer_url_base,
+						   const std::string &transfer_token_file)
+	: m_storage_prefix(std::move(storage_prefix)),
+	  m_endpoint_path(endpoint_path), m_transfer_url(transfer_url_base),
+	  m_transfer_token(transfer_token_file, &log) {
+	// Strip the trailing slash from endpoint_path before embedding it in
+	// the URL template.  Relative paths always start with '/', so
+	// concatenating a trailing slash here would produce a double-slash (e.g.
+	// "?path=//top_level_path/custom_path").  Globus interprets "?path=//" as
+	// the root path and returns a 200 instead of a 404, causing
+	// parent-directory existence checks to spuriously succeed.
+	std::string ep = endpoint_path;
+	if (!ep.empty() && ep.back() == '/') {
+		ep.pop_back();
+	}
+	m_transfer_url += "/%s?path=" + ep;
+}
+
+const GlobusExport *
+GlobusFileSystem::ResolvePath(const char *path,
+							  std::string &relative_path) const {
+	auto exp = m_exports.Resolve(path, relative_path);
+	if (exp) {
+		relative_path = "/" + relative_path;
+	}
+	return exp;
 }
 
 XrdOssDF *GlobusFileSystem::newDir(const char *user) {
@@ -179,18 +211,22 @@ XrdOssDF *GlobusFileSystem::newFile(const char *user) {
 int GlobusFileSystem::Stat(const char *path, struct stat *buff, int opts,
 						   XrdOucEnv *env) {
 	// Extract the part of path that comes after the storage prefix
-	std::string relative_path = extractRelativePath(path);
+	std::string relative_path;
+	auto exp = ResolvePath(path, relative_path);
+	if (!exp) {
+		return -ENOENT;
+	}
 
 	m_log.Log(LogMask::Debug, "GlobusFileSystem::Stat", "Stat'ing path",
 			  relative_path.c_str());
 
-	auto token = getTransferToken();
+	auto token = exp->getTransferToken();
 	if (!token) {
 		m_log.Emsg("Stat", "Failed to get transfer token");
 		return -ENOENT;
 	}
 
-	HTTPDownload statCommand(getStatUrl(relative_path), "", m_log, token);
+	HTTPDownload statCommand(exp->getStatUrl(relative_path), "", m_log, token);
 	if (!statCommand.SendRequest(0, 0)) {
 		return HTTPRequest::HandleHTTPError(statCommand, m_log, "GET", "");
 	}
@@ -255,16 +291,18 @@ int GlobusFileSystem::Mkdir(const char *path, mode_t mode, int mkpath,
 		return -ENOENT;
 	}
 
-	auto token = getTransferToken();
+	std::string relative_path;
+	auto exp = ResolvePath(path, relative_path);
+	if (!exp) {
+		return -ENOENT;
+	}
+
+	auto token = exp->getTransferToken();
 	if (!token) {
 		m_log.Emsg("Mkdir", "Failed to get transfer token");
 		return -ENOENT;
 	}
 
-	std::string relative_path = extractRelativePath(path);
-	if (relative_path.empty()) {
-		relative_path = "/";
-	}
 	while (relative_path.size() > 1 && relative_path.back() == '/') {
 		relative_path.pop_back();
 	}
@@ -277,9 +315,9 @@ int GlobusFileSystem::Mkdir(const char *path, mode_t mode, int mkpath,
 	// anywhere in the path. In this case, it returns HTTP code 404
 
 	if (!mkpath) {
-		GlobusMkdirRequest mkdirCommand(getMkdirUrl(), m_log, token);
+		GlobusMkdirRequest mkdirCommand(exp->getMkdirUrl(), m_log, token);
 		nlohmann::json body = {{"DATA_TYPE", "mkdir"},
-							   {"path", buildEndpointPath(relative_path)}};
+							   {"path", exp->buildEndpointPath(relative_path)}};
 		if (!mkdirCommand.SendRequest(body.dump())) {
 			unsigned long httpCode = mkdirCommand.getResponseCode();
 			// Globus mkdir semantics: 202 = success, 502 = exists, 403 = perms,
@@ -319,16 +357,13 @@ int GlobusFileSystem::Mkdir(const char *path, mode_t mode, int mkpath,
 	// Probe from deepest directory back toward root to find the deepest
 	// existing prefix. This avoids sweeping mkdir from the root every time.
 	// The prefixes are relative paths (e.g. "/top_level_path/custom_path"), so
-	// we must prepend the storage prefix before calling Stat so that
-	// extractRelativePath can correctly strip the prefix and produce the right
-	// Transfer API URL.  Without the storage prefix, extractRelativePath falls
-	// back to "/" (root), making every Stat appear to succeed and causing the
-	// actual mkdir loop to be skipped.
+	// we must prepend the storage prefix before calling Stat so that it
+	// resolves to this export and produces the right Transfer API URL.
 	int first_missing_idx = 0;
 	for (int idx = static_cast<int>(prefixes.size()) - 1; idx >= 0; --idx) {
 		struct stat sb;
-		int stat_rv =
-			Stat((m_storage_prefix + prefixes[idx]).c_str(), &sb, 0, env);
+		int stat_rv = Stat((exp->getStoragePrefix() + prefixes[idx]).c_str(),
+						   &sb, 0, env);
 		if (stat_rv == 0) {
 			if (!S_ISDIR(sb.st_mode)) {
 				return -ENOTDIR;
@@ -345,9 +380,9 @@ int GlobusFileSystem::Mkdir(const char *path, mode_t mode, int mkpath,
 	// EEXIST if another writer creates a directory between our Stat and Mkdir.
 	for (int idx = first_missing_idx; idx < static_cast<int>(prefixes.size());
 		 ++idx) {
-		GlobusMkdirRequest mkdirCommand(getMkdirUrl(), m_log, token);
+		GlobusMkdirRequest mkdirCommand(exp->getMkdirUrl(), m_log, token);
 		nlohmann::json body = {{"DATA_TYPE", "mkdir"},
-							   {"path", buildEndpointPath(prefixes[idx])}};
+							   {"path", exp->buildEndpointPath(prefixes[idx])}};
 		int rv = 0;
 		if (!mkdirCommand.SendRequest(body.dump())) {
 			unsigned long httpCode = mkdirCommand.getResponseCode();
@@ -373,21 +408,21 @@ int GlobusFileSystem::Mkdir(const char *path, mode_t mode, int mkpath,
 }
 
 const std::string
-GlobusFileSystem::getLsUrl(const std::string &relative_path) const {
+GlobusExport::getLsUrl(const std::string &relative_path) const {
 	return getOperationUrl("ls", relative_path);
 }
 
 const std::string
-GlobusFileSystem::getStatUrl(const std::string &relative_path) const {
+GlobusExport::getStatUrl(const std::string &relative_path) const {
 	return getOperationUrl("stat", relative_path);
 }
 
-const std::string GlobusFileSystem::getMkdirUrl() const {
+const std::string GlobusExport::getMkdirUrl() const {
 	return getOperationUrl("mkdir");
 }
 
 std::string
-GlobusFileSystem::buildEndpointPath(const std::string &relative_path) const {
+GlobusExport::buildEndpointPath(const std::string &relative_path) const {
 	std::string endpoint = m_endpoint_path.empty() ? "/" : m_endpoint_path;
 	if (endpoint[0] != '/') {
 		endpoint = "/" + endpoint;
@@ -414,8 +449,8 @@ GlobusFileSystem::buildEndpointPath(const std::string &relative_path) const {
 }
 
 const std::string
-GlobusFileSystem::getOperationUrl(const std::string &operation,
-								  const std::string &relative_path) const {
+GlobusExport::getOperationUrl(const std::string &operation,
+							  const std::string &relative_path) const {
 	if (m_transfer_url.empty()) {
 		return "";
 	}
@@ -430,22 +465,6 @@ GlobusFileSystem::getOperationUrl(const std::string &operation,
 	}
 
 	return result;
-}
-
-std::string
-GlobusFileSystem::extractRelativePath(const std::string &path) const {
-	std::string relative_path = "/";
-
-	if (!m_storage_prefix.empty() && path.find(m_storage_prefix) == 0) {
-		relative_path = path.substr(m_storage_prefix.length());
-		if (relative_path.empty()) {
-			relative_path = "/";
-		} else if (relative_path[0] != '/') {
-			relative_path = "/" + relative_path;
-		}
-	}
-
-	return relative_path;
 }
 
 time_t GlobusFileSystem::parseTimestamp(const std::string &last_modified) {

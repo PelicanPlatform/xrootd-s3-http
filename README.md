@@ -97,6 +97,58 @@ httpserver.host_name <hostname of HTTP server>
 httpserver.host_url <host url>
 ```
 
+Instead of `host_name` and `host_url`, an export can name the remote location with `httpserver.url_base`, the URL that object names are appended to.
+`httpserver.storage_prefix` sets the path prefix the export serves; the rest of a path is the object's name on the remote server.
+Without a storage prefix, an export configured by `host_name` serves the paths under `/<host_name>`, and one configured by `url_base` serves every path.
+`httpserver.token_file` names a file holding a bearer token to send with each request, and `httpserver.remote_flavor` (`http`, `webdav` or the default `auto`) chooses how directories are listed.
+
+#### Multiple exports
+
+To serve several remote locations, each under its own prefix, put each export's directives between `httpserver.begin` and `httpserver.end`:
+
+```
+httpserver.token_file /etc/xrootd/http-token
+httpserver.remote_flavor webdav
+
+httpserver.begin
+httpserver.storage_prefix /data
+httpserver.url_base https://one.example.org/data
+httpserver.end
+
+httpserver.begin
+httpserver.storage_prefix /archive
+httpserver.url_base https://two.example.org/archive
+httpserver.remote_flavor http
+httpserver.end
+```
+
+A path goes to the export with the longest storage prefix it falls under, matching whole path components, so `/data2/file` is not under `/data`.
+A path that no export serves does not exist.
+Directives outside any block apply to every block that does not set them, wherever they appear in the file; `httpserver.trace` always applies to the whole plugin.
+No two exports may serve the same prefix.
+
+### Configure a Globus Backend
+
+The Globus plugin wraps the HTTP plugin: it reads, writes and deletes objects through the HTTP plugin, and stats, lists and creates directories through the Globus Transfer API.
+
+```
+ofs.osslib libXrdOssHttp.so
+ofs.osslib ++ libXrdOssGlobus.so
+
+httpserver.url_base https://<collection HTTPS server>/<collection path>
+httpserver.storage_prefix /data
+httpserver.token_file /etc/xrootd/https-token
+
+globus.storage_prefix /data
+globus.endpoint_path /<collection path>
+globus.transfer_url_base https://transfer.api.globusonline.org/v0.10/operation/endpoint/<collection ID>
+globus.transfer_token_file /etc/xrootd/transfer-token
+```
+
+`globus.endpoint_path` is the directory on the collection that the storage prefix maps to.
+Both `globus.endpoint_path` and `globus.transfer_url_base` are required.
+To serve several directories, put each export's `globus.*` directives between `globus.begin` and `globus.end`, and its `httpserver.*` directives between `httpserver.begin` and `httpserver.end`; the rules are those of the HTTP plugin's multiple exports.
+
 ### Configure an S3 Backend
 
 To configure the S3 plugin, add the following line to the Xrootd configuration file:
