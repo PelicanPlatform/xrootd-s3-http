@@ -28,10 +28,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -60,8 +62,11 @@ class MockHttpServer {
   public:
 	MockHttpServer(int status, std::string body)
 		: m_status(status), m_body(std::move(body)) {
-		m_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+		m_fd = socket(AF_INET, SOCK_STREAM, 0);
 		EXPECT_GE(m_fd, 0);
+		// Non-blocking, so a connection that goes away between poll() and
+		// accept() cannot leave the server thread stuck in accept().
+		fcntl(m_fd, F_SETFL, fcntl(m_fd, F_GETFL) | O_NONBLOCK);
 		int one = 1;
 		setsockopt(m_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
@@ -82,12 +87,14 @@ class MockHttpServer {
 	}
 
 	~MockHttpServer() {
+		// The server thread notices m_running within one poll() timeout.
+		// Close the socket only after it has exited, so it never waits on a
+		// descriptor that has been closed (and possibly reused).
 		m_running = false;
-		shutdown(m_fd, SHUT_RDWR);
-		close(m_fd);
 		if (m_thread.joinable()) {
 			m_thread.join();
 		}
+		close(m_fd);
 	}
 
 	std::string endpoint() const {
@@ -108,14 +115,21 @@ class MockHttpServer {
 
   private:
 	void Run() {
+		// Wait for connections with a timeout rather than blocking in
+		// accept(): closing or shutting down a listening socket does not wake
+		// a thread blocked in accept() on every platform.
 		while (m_running) {
-			int client = accept(m_fd, nullptr, nullptr);
-			if (client < 0) {
-				if (!m_running) {
-					break;
-				}
+			pollfd pfd{m_fd, POLLIN, 0};
+			if (poll(&pfd, 1, 100) <= 0) {
 				continue;
 			}
+			int client = accept(m_fd, nullptr, nullptr);
+			if (client < 0) {
+				continue;
+			}
+			// Some platforms (macOS, the BSDs) give the accepted socket the
+			// listening socket's O_NONBLOCK; Handle() expects blocking reads.
+			fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK);
 			Handle(client);
 			close(client);
 		}
