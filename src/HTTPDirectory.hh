@@ -57,20 +57,20 @@ class HTTPDirectory : public XrdOssDF {
 	std::string extractHTMLTable(const std::string &htmlContent);
 
 	// Parse a WebDAV PROPFIND (207 Multi-Status) XML document into
-	// m_remoteList.  `requestObject` is the object path that was listed and is
-	// used to drop the collection's own self-entry from the results.
+	// m_remoteList.  `requestPath` is the path on the server that was listed
+	// and is used to drop the collection's own self-entry from the results.
 	void parseWebDAVToListing(const std::string &xmlContent,
-							  const std::string &requestObject);
+							  const std::string &requestPath);
 
-	// Retrieve the listing for `object` on `hostUrl` via a plain-HTTP GET of
+	// Retrieve the listing for `object` on `exp` via a plain-HTTP GET of
 	// the HTML directory index.  Returns 0 on success (or a soft failure, to
 	// preserve prior behavior).
-	int listViaHTTP(const std::string &hostUrl, const std::string &object);
+	int listViaHTTP(const HTTPExport &exp, const std::string &object);
 
-	// Retrieve the listing for `object` on `hostUrl` via a WebDAV PROPFIND.
+	// Retrieve the listing for `object` on `exp` via a WebDAV PROPFIND.
 	// Returns 0 on success, -ENOTSUP if the server rejected PROPFIND with 405
 	// (so the caller may fall back to HTTP), or another negative errno.
-	int listViaWebDAV(const std::string &hostUrl, const std::string &object);
+	int listViaWebDAV(const HTTPExport &exp, const std::string &object);
 
 	// Set by StatRet(); stays null when the caller lists without asking for
 	// stat information.

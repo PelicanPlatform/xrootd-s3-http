@@ -105,6 +105,7 @@ set(PelicanHttpCoreSources
   src/CurlUtil.cc
   src/HTTPCommands.cc
   src/TokenFile.cc
+  src/ExportConfig.cc
   src/stl_string_utils.cc
   src/shortfile.cc
   src/logging.cc)

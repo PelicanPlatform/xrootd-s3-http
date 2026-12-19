@@ -49,19 +49,20 @@ void GlobusDirectory::Reset() {
 	m_directories.clear();
 	m_stat_buf = nullptr;
 	m_object = "";
+	m_export = nullptr;
 }
 
 int GlobusDirectory::ListGlobusDir() {
 	m_log.Log(XrdHTTPServer::Debug, "GlobusDirectory::ListGlobusDir",
 			  "Listing directory:", m_object.c_str());
 
-	auto token = m_fs.getTransferToken();
+	auto token = m_export->getTransferToken();
 	if (!token) {
 		m_log.Emsg("Listing", "Failed to get transfer token");
 		return -ENOENT;
 	}
 
-	HTTPDownload listCommand(m_fs.getLsUrl(), m_object, m_log, token);
+	HTTPDownload listCommand(m_export->getLsUrl(), m_object, m_log, token);
 	if (!listCommand.SendRequest(0, 0)) {
 		return HTTPRequest::HandleHTTPError(
 			listCommand, m_log, "Globus directory listing", m_object.c_str());
@@ -122,13 +123,10 @@ int GlobusDirectory::Opendir(const char *path, XrdOucEnv &env) {
 		realPath = realPath + "/";
 	}
 
-	std::string storagePrefix = m_fs.getStoragePrefix();
 	std::string object;
-
-	if (realPath.find(storagePrefix) == 0) {
-		object = realPath.substr(storagePrefix.length());
-	} else {
-		object = realPath;
+	m_export = m_fs.ResolvePath(realPath.c_str(), object);
+	if (!m_export) {
+		return -ENOENT;
 	}
 
 	if (!object.empty() && object[0] == '/') {

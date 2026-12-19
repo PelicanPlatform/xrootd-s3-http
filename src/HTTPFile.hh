@@ -102,6 +102,7 @@ class HTTPFile : public XrdOssDF {
 
 	std::string m_hostname;
 	std::string m_hostUrl;
+	const TokenFile *m_token{nullptr};
 	std::string m_object;
 	// Whether the file was opened in write mode
 	bool m_write{false};

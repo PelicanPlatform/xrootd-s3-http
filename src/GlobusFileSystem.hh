@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "ExportConfig.hh"
 #include "TokenFile.hh"
 
 #include <XrdOss/XrdOssWrapper.hh>
@@ -26,6 +27,39 @@
 
 #include <memory>
 #include <string>
+
+// One export: the paths under one prefix, served from one directory of a
+// Globus collection.
+class GlobusExport {
+  public:
+	GlobusExport(XrdSysError &log, std::string storage_prefix,
+				 const std::string &endpoint_path,
+				 const std::string &transfer_url_base,
+				 const std::string &transfer_token_file);
+
+	// The prefix of the paths this export serves, in the form
+	// NormalizeExportPrefix() gives.
+	const std::string &getStoragePrefix() const { return m_storage_prefix; }
+	const TokenFile *getTransferToken() const { return &m_transfer_token; }
+
+	// Methods to get operation-specific URLs
+	const std::string getLsUrl(const std::string &relative_path = "") const;
+	const std::string getStatUrl(const std::string &relative_path = "") const;
+	const std::string getMkdirUrl() const;
+
+	// The path on the collection of a path relative to this export.
+	std::string buildEndpointPath(const std::string &relative_path) const;
+
+  private:
+	const std::string
+	getOperationUrl(const std::string &operation,
+					const std::string &relative_path = "") const;
+
+	const std::string m_storage_prefix;
+	std::string m_endpoint_path;
+	std::string m_transfer_url;
+	TokenFile m_transfer_token;
+};
 
 class GlobusFileSystem : public XrdOssWrapper {
   public:
@@ -78,14 +112,12 @@ class GlobusFileSystem : public XrdOssWrapper {
 	}
 	int Unlink(const char *path, int Opts = 0, XrdOucEnv *env = 0) override;
 
-	// Getters for Globus-specific configuration
-	const std::string &getStoragePrefix() const { return m_storage_prefix; }
-	const TokenFile *getTransferToken() const { return &m_transfer_token; }
-
-	// Methods to get operation-specific URLs
-	const std::string getLsUrl(const std::string &relative_path = "") const;
-	const std::string getStatUrl(const std::string &relative_path = "") const;
-	const std::string getMkdirUrl() const;
+	// Find the export serving `path` and set `relative_path` to the rest of
+	// the path, starting with '/'.  Returns nullptr if no export serves the
+	// path.
+	const GlobusExport *ResolvePath(const char *path,
+									std::string &relative_path) const;
+	size_t getExportCount() const { return m_exports.size(); }
 
 	// Static utility method for parsing timestamps
 	static time_t parseTimestamp(const std::string &last_modified);
@@ -96,21 +128,11 @@ class GlobusFileSystem : public XrdOssWrapper {
 								const std::string &source, std::string &target);
 
   private:
-	const std::string
-	getOperationUrl(const std::string &operation,
-					const std::string &relative_path = "") const;
-
-	std::string buildEndpointPath(const std::string &relative_path) const;
-
-	// Extract the relative path by removing the storage prefix
-	std::string extractRelativePath(const std::string &path) const;
+	// Build an export from its settings and add it; false if they are invalid.
+	bool AddExport(const ExportSettings &settings);
 
 	XrdOss *m_oss;
 	XrdSysError m_log;
 
-	// Globus-specific configuration
-	std::string m_transfer_url;
-	std::string m_storage_prefix;
-	std::string m_endpoint_path;
-	TokenFile m_transfer_token;
+	ExportTable<GlobusExport> m_exports;
 };

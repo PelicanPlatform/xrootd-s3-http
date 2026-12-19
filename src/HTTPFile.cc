@@ -91,27 +91,19 @@ int HTTPFile::Open(const char *path, int Oflag, mode_t Mode, XrdOucEnv &env) {
 		}
 	}
 
-	auto configured_hostname = m_oss->getHTTPHostName();
-	auto configured_hostUrl = m_oss->getHTTPHostUrl();
-	const auto &configured_url_base = m_oss->getHTTPUrlBase();
-	if (!configured_url_base.empty()) {
-		configured_hostUrl = configured_url_base;
-		configured_hostname = m_oss->getStoragePrefix();
-	}
-
 	//
 	// Check the path for validity.
 	//
 	std::string object;
-	int rv = parse_path(configured_hostname, path, object);
-
-	if (rv != 0) {
-		return rv;
+	auto exp = m_oss->ResolvePath(path, object);
+	if (!exp) {
+		return -ENOENT;
 	}
 
 	m_object = object;
-	m_hostname = configured_hostname;
-	m_hostUrl = configured_hostUrl;
+	m_hostname = exp->getPathPrefix();
+	m_hostUrl = exp->getHostUrl();
+	m_token = exp->getToken();
 
 	if ((Oflag & O_ACCMODE) == O_RDONLY) {
 		struct stat buf;
@@ -136,7 +128,7 @@ ssize_t HTTPFile::Read(void *buffer, off_t offset, size_t size) {
 		m_log.Log(LogMask::Warning, "HTTPFile::Read", "File not open");
 		return -EBADF;
 	}
-	HTTPDownload download(m_hostUrl, m_object, m_log, m_oss->getToken());
+	HTTPDownload download(m_hostUrl, m_object, m_log, m_token);
 	m_log.Log(
 		LogMask::Debug, "HTTPFile::Read",
 		"About to perform download from HTTPFile::Read(): hostname / object:",
@@ -176,7 +168,7 @@ int HTTPFile::Fstat(struct stat *buff) {
 	m_log.Log(LogMask::Debug, "HTTPFile::Fstat",
 			  "About to perform HTTPFile::Fstat():", m_hostUrl.c_str(),
 			  m_object.c_str());
-	HTTPHead head(m_hostUrl, m_object, m_log, m_oss->getToken());
+	HTTPHead head(m_hostUrl, m_object, m_log, m_token);
 
 	if (!head.SendRequest()) {
 		// SendRequest() returns false for all errors, including ones
@@ -258,7 +250,7 @@ ssize_t HTTPFile::Write(const void *buffer, off_t offset, size_t size) {
 
 	// Small object optimization as in S3File::Write()
 	if (!m_write_offset && m_object_size == static_cast<off_t>(size)) {
-		HTTPUpload upload(m_hostUrl, m_object, m_log, m_oss->getToken());
+		HTTPUpload upload(m_hostUrl, m_object, m_log, m_token);
 		std::string payload((char *)buffer, size);
 		if (!upload.SendRequest(payload)) {
 			return HTTPRequest::HandleHTTPError(upload, m_log, "PUT",
@@ -280,8 +272,7 @@ ssize_t HTTPFile::Write(const void *buffer, off_t offset, size_t size) {
 			m_write_offset = -1;
 			return -EIO;
 		}
-		m_write_op.reset(
-			new HTTPUpload(m_hostUrl, m_object, m_log, m_oss->getToken()));
+		m_write_op.reset(new HTTPUpload(m_hostUrl, m_object, m_log, m_token));
 		std::string payload((char *)buffer, size);
 		if (!m_write_op->StartStreamingRequest(payload, m_object_size)) {
 			return HTTPRequest::HandleHTTPError(
@@ -327,7 +318,7 @@ int HTTPFile::Close(long long *retsz) {
 	// If we opened the object in write mode but did not actually write
 	// anything, make a quick zero-length file.
 	if (m_write && !m_write_offset) {
-		HTTPUpload upload(m_hostUrl, m_object, m_log, m_oss->getToken());
+		HTTPUpload upload(m_hostUrl, m_object, m_log, m_token);
 		if (!upload.SendRequest("")) {
 			return HTTPRequest::HandleHTTPError(
 				upload, m_log, "PUT zero-length", m_object.c_str());

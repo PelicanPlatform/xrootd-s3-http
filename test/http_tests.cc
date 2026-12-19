@@ -41,6 +41,7 @@ std::string g_ca_file;
 std::string g_config_file;
 std::string g_config_file_webdav;
 std::string g_config_file_auto;
+std::string g_config_file_multi;
 std::string g_url;
 
 void parseEnvFile() {
@@ -75,6 +76,8 @@ void parseEnvFile() {
 			g_config_file_webdav = val;
 		} else if (key == "XROOTD_CFG_AUTO") {
 			g_config_file_auto = val;
+		} else if (key == "XROOTD_CFG_MULTI") {
+			g_config_file_multi = val;
 		}
 	}
 }
@@ -128,6 +131,13 @@ listDirectory(HTTPFileSystem &fs, const char *path, XrdOucEnv &env) {
 	return entries;
 }
 
+// The listing flavor of the export serving `path`.
+static RemoteFlavor flavorOf(HTTPFileSystem &fs, const char *path) {
+	std::string object;
+	auto exp = fs.ResolvePath(path, object);
+	return exp ? exp->getResolvedFlavor() : RemoteFlavor::Unknown;
+}
+
 // List a mixed directory (one file, one subdirectory) over the WebDAV
 // (PROPFIND) flavor and verify the entries, their types, and sizes.
 TEST(TestHTTPFile, TestListWebDAV) {
@@ -137,7 +147,7 @@ TEST(TestHTTPFile, TestListWebDAV) {
 	XrdSysLogger log;
 	XrdOucEnv env;
 	HTTPFileSystem fs(&log, g_config_file_webdav.c_str(), &env);
-	ASSERT_EQ(fs.getResolvedFlavor(), RemoteFlavor::Webdav);
+	ASSERT_EQ(flavorOf(fs, "/listdir"), RemoteFlavor::Webdav);
 
 	auto entries = listDirectory(fs, "/listdir", env);
 	ASSERT_EQ(entries.size(), 2u);
@@ -174,12 +184,43 @@ TEST(TestHTTPFile, TestListAuto) {
 	XrdOucEnv env;
 	HTTPFileSystem fs(&log, g_config_file_auto.c_str(), &env);
 	// The startup OPTIONS probe should have detected WebDAV support.
-	ASSERT_EQ(fs.getResolvedFlavor(), RemoteFlavor::Webdav);
+	ASSERT_EQ(flavorOf(fs, "/listdir"), RemoteFlavor::Webdav);
 
 	auto entries = listDirectory(fs, "/listdir", env);
 	ASSERT_EQ(entries.size(), 2u);
 	ASSERT_EQ(entries.count("file_a.txt"), 1u);
 	ASSERT_EQ(entries.count("subdir"), 1u);
+}
+
+// Two exports on one server: each path goes to its own export's URL, with
+// the export's prefix removed, and each export lists with its own flavor.
+TEST(TestHTTPFile, TestMultipleExports) {
+	ASSERT_FALSE(g_config_file_multi.empty())
+		<< "multi-export config file not provided by the test harness";
+
+	XrdSysLogger log;
+	XrdOucEnv env;
+	HTTPFileSystem fs(&log, g_config_file_multi.c_str(), &env);
+	ASSERT_EQ(fs.getExportCount(), 2u);
+	EXPECT_EQ(flavorOf(fs, "/first"), RemoteFlavor::Http);
+	EXPECT_EQ(flavorOf(fs, "/second"), RemoteFlavor::Webdav);
+
+	struct stat si;
+	ASSERT_EQ(fs.Stat("/first/hello_world.txt", &si, 0, &env), 0);
+	EXPECT_EQ(si.st_size, 13);
+	ASSERT_EQ(fs.Stat("/second/file_a.txt", &si, 0, &env), 0);
+	EXPECT_EQ(si.st_size, 10);
+	EXPECT_EQ(fs.Stat("/second/hello_world.txt", &si, 0, &env), -ENOENT);
+	EXPECT_EQ(fs.Stat("/third/hello_world.txt", &si, 0, &env), -ENOENT);
+
+	auto first = listDirectory(fs, "/first", env);
+	ASSERT_EQ(first.size(), 1u);
+	EXPECT_EQ(first.count("hello_world.txt"), 1u);
+
+	auto second = listDirectory(fs, "/second", env);
+	ASSERT_EQ(second.size(), 2u);
+	EXPECT_EQ(second.count("file_a.txt"), 1u);
+	EXPECT_EQ(second.count("subdir"), 1u);
 }
 
 // The explicit "http" flavor lists the same directory via the HTML index; the
@@ -188,7 +229,7 @@ TEST(TestHTTPFile, TestListHTTPFlavor) {
 	XrdSysLogger log;
 	XrdOucEnv env;
 	HTTPFileSystem fs(&log, g_config_file.c_str(), &env);
-	ASSERT_EQ(fs.getResolvedFlavor(), RemoteFlavor::Http);
+	ASSERT_EQ(flavorOf(fs, "/listdir"), RemoteFlavor::Http);
 
 	auto entries = listDirectory(fs, "/listdir", env);
 	ASSERT_EQ(entries.size(), 2u);
