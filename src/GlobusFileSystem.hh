@@ -99,7 +99,7 @@ class GlobusFileSystem : public XrdOssWrapper {
 	const std::string
 	getOperationUrl(const std::string &operation,
 					const std::string &relative_path = "") const;
-	
+
 	std::string buildEndpointPath(const std::string &relative_path) const;
 
 	// Extract the relative path by removing the storage prefix
