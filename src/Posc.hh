@@ -59,20 +59,43 @@ class PoscFileSystem final : public XrdOssWrapper {
 	virtual int Create(const char *tid, const char *path, mode_t mode,
 					   XrdOucEnv &env, int opts = 0) override;
 
-	// Expire all old/stale files in the POSC directory.
+	// Expire all old/stale files in every POSC staging directory.
 	//
 	// Not intended to be called directly except by unit tests.
 	void ExpireFiles();
 
 	// Generate a POSC filename for a given path.
-	// The resulting filename will be within the POSC directory and will
-	// have a high chance for being unique; unlike mkstemp however, there's
-	// no guarantee provided for uniqueness.
+	// The resulting filename will be within the staging directory selected
+	// for `path` (see StagingDirFor) and will have a high chance for being
+	// unique; unlike mkstemp however, there's no guarantee provided for
+	// uniqueness.  Returns the empty string if no staging directory applies
+	// to `path`.
 	std::string GeneratePoscFile(const char *path, XrdOucEnv &env);
 
 	bool InBypassPrefix(const std::filesystem::path &path) const;
 
+	// Returns true if `path` is inside (or equal to) any staging directory.
 	bool InPoscDir(const std::filesystem::path &path) const;
+
+	// Returns true if `path` is a strict ancestor of any staging directory.
+	bool ContainsPoscDir(const std::filesystem::path &path) const;
+
+	// Returns the staging directory for an upload whose destination is
+	// `path`: the staging directory of the longest `posc.export` namespace
+	// prefix containing `path`, else the `posc.prefix` directory.  Returns
+	// an empty path if neither applies.
+	std::filesystem::path
+	StagingDirFor(const std::filesystem::path &path) const;
+
+	// Every configured staging directory (the `posc.prefix` directory, if
+	// set, followed by the distinct `posc.export` staging directories).
+	const std::vector<std::filesystem::path> &StagingDirs() const {
+		return m_staging_dirs;
+	}
+
+	// Lexically normalize a path and drop any trailing separator so that
+	// component-wise prefix comparisons (PathHasPrefix) behave.
+	static std::filesystem::path NormalizePath(const std::filesystem::path &);
 
 	static bool PathHasPrefix(const std::filesystem::path &path,
 							  const std::filesystem::path &prefix);
@@ -109,8 +132,6 @@ class PoscFileSystem final : public XrdOssWrapper {
 	virtual const char *Lfn2Pfn(const char *Path, char *buff, int blen,
 								int &rc) override;
 
-	std::pair<bool, std::string> SanitizePrefix(const std::filesystem::path &);
-
 	static void SetFileTimeout(std::chrono::steady_clock::duration timeout) {
 		m_posc_file_timeout = timeout;
 	}
@@ -118,7 +139,19 @@ class PoscFileSystem final : public XrdOssWrapper {
   private:
 	static void ExpireThread(PoscFileSystem *fs);
 
-	void ExpireUserFiles(XrdOucEnv &env);
+	// Expire stale files in a single staging directory.
+	void ExpireStagingDir(const std::filesystem::path &staging_dir);
+
+	void ExpireUserFiles(const std::filesystem::path &staging_dir,
+						 XrdOucEnv &env);
+
+	// Create the staging directory if needed and verify it is a directory.
+	bool EnsureStagingDir(const std::filesystem::path &staging_dir);
+
+	// Check the staging directories against the exports and each other;
+	// populates m_staging_dirs.  Returns false (after logging) on an
+	// invalid layout.
+	bool ValidateStagingDirs();
 
 	// Invoked on the shutdown of the library, will trigger the background
 	// threads to wrap up and have a clean exit.
@@ -130,9 +163,21 @@ class PoscFileSystem final : public XrdOssWrapper {
 	template <class Fn, class... Args>
 	int VerifyPath(std::string_view path, Fn &&fn, Args &&...args);
 
-	// The location where temporary files are stored while they are being
-	// written.
+	// The default location where temporary files are stored while they are
+	// being written (`posc.prefix`).  May be empty if every upload is
+	// covered by a `posc.export` line.
 	std::filesystem::path m_posc_dir;
+
+	// A `posc.export` line: uploads under `prefix` stage in `staging_dir`.
+	struct PoscExport {
+		std::filesystem::path prefix;
+		std::filesystem::path staging_dir;
+	};
+	std::vector<PoscExport> m_exports;
+
+	// All staging directories; each is hidden from the namespace and
+	// scanned by the expiry thread.
+	std::vector<std::filesystem::path> m_staging_dirs;
 
 	// Path prefixes where POSC should be bypassed.
 	// Files under these prefixes are written directly to the final

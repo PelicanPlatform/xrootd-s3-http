@@ -27,8 +27,10 @@
 #include <XrdSys/XrdSysPlatform.hh>
 #include <XrdVersion.hh>
 
+#include <algorithm>
 #include <fcntl.h>
 #include <functional>
+#include <iterator>
 #include <sstream>
 #include <thread>
 
@@ -63,6 +65,10 @@ PoscFileSystem::PoscFileSystem(XrdOss *oss, std::unique_ptr<XrdSysError> log,
 							   const std::string &posc_dir, LogMask log_mask)
 	: XrdOssWrapper(*oss), m_oss(oss), m_log(std::move(log)) {
 	m_log->setMsgMask(log_mask);
+	m_posc_dir = NormalizePath(posc_dir);
+	if (!m_posc_dir.is_absolute() || !ValidateStagingDirs()) {
+		throw std::runtime_error("Invalid POSC directory: " + posc_dir);
+	}
 	InitPosc();
 }
 
@@ -107,8 +113,11 @@ int PoscFileSystem::Chmod(const char *path, mode_t mode, XrdOucEnv *env) {
 bool PoscFileSystem::Config(const char *configfn) {
 	m_log->setMsgMask(LogMask::Error | LogMask::Warning);
 	m_bypass_prefixes.clear();
+	m_exports.clear();
+	m_staging_dirs.clear();
+	m_posc_dir.clear();
 
-	XrdOucGatherConf poscConf("posc.prefix posc.trace posc.bypass",
+	XrdOucGatherConf poscConf("posc.prefix posc.export posc.trace posc.bypass",
 							  m_log.get());
 	int result;
 	if ((result = poscConf.Gather(configfn, XrdOucGatherConf::trim_lines)) <
@@ -153,13 +162,62 @@ bool PoscFileSystem::Config(const char *configfn) {
 									  "Usage: posc.prefix posc_directory");
 				return false;
 			}
-			m_posc_dir = std::filesystem::path(val);
+			m_posc_dir = NormalizePath(val);
 			if (!m_posc_dir.is_absolute()) {
 				m_log->Emsg("Config",
 							"posc.prefix requires an absolute path.  Usage: "
 							"posc.prefix posc_directory");
 				return false;
 			}
+		} else if (!strcmp(val, "export")) {
+			static const char *usage =
+				"Usage: posc.export namespace_prefix staging_directory";
+			char *tok;
+			std::string ns_str, staging_str;
+			if ((tok = poscConf.GetToken())) {
+				ns_str = tok;
+			}
+			if ((tok = poscConf.GetToken())) {
+				staging_str = tok;
+			}
+			if (ns_str.empty() || staging_str.empty()) {
+				m_log->Emsg("Config", "posc.export requires two arguments.",
+							usage);
+				return false;
+			}
+			if ((tok = poscConf.GetToken())) {
+				m_log->Emsg("Config",
+							"posc.export has an unexpected argument:", tok,
+							usage);
+				return false;
+			}
+			PoscExport exp{NormalizePath(ns_str), NormalizePath(staging_str)};
+			if (!exp.prefix.is_absolute()) {
+				m_log->Emsg("Config",
+							"posc.export namespace prefix must be absolute:",
+							ns_str.c_str(), usage);
+				return false;
+			}
+			if (!exp.staging_dir.is_absolute()) {
+				m_log->Emsg("Config",
+							"posc.export staging directory must be absolute:",
+							staging_str.c_str(), usage);
+				return false;
+			}
+			for (const auto &other : m_exports) {
+				if (other.prefix == exp.prefix) {
+					m_log->Emsg("Config",
+								"posc.export namespace prefix given more than "
+								"once:",
+								exp.prefix.c_str());
+					return false;
+				}
+			}
+			m_log->Log(LogMask::Info, "Config",
+					   ("Uploads under " + exp.prefix.string() +
+						" will stage in " + exp.staging_dir.string())
+						   .c_str());
+			m_exports.push_back(std::move(exp));
 		} else if (!strcmp(val, "bypass")) {
 			if (!(val = poscConf.GetToken())) {
 				m_log->Emsg("Config",
@@ -183,36 +241,100 @@ bool PoscFileSystem::Config(const char *configfn) {
 			return false;
 		}
 	}
-	if (m_posc_dir.empty()) {
+	if (m_posc_dir.empty() && m_exports.empty()) {
 		m_log->Emsg("Config",
-					"No POSC temporary directory specified but is required. "
-					"Usage: posc.prefix posc_directory");
+					"No POSC staging directory specified but one is required. "
+					"Usage: posc.prefix posc_directory and/or "
+					"posc.export namespace_prefix staging_directory");
 		return false;
 	}
-	struct stat sb;
-	int rv;
-	if ((rv = m_oss->Stat(m_posc_dir.c_str(), &sb, 0, nullptr)) != 0) {
-		if (rv == -ENOENT) {
-			m_log->Emsg("Config", "POSC directory does not exist",
-						m_posc_dir.c_str());
-			if ((rv = m_oss->Mkdir(m_posc_dir.c_str(), 0755, 1, nullptr)) !=
-				0) {
-				m_log->Emsg("Config", "Failed to create POSC directory",
-							m_posc_dir.c_str(), strerror(-rv));
+	if (!ValidateStagingDirs()) {
+		return false;
+	}
+	for (const auto &staging_dir : m_staging_dirs) {
+		if (!EnsureStagingDir(staging_dir)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool PoscFileSystem::ValidateStagingDirs() {
+	m_staging_dirs.clear();
+	if (!m_posc_dir.empty()) {
+		m_staging_dirs.push_back(m_posc_dir);
+	}
+	for (const auto &exp : m_exports) {
+		if (std::find(m_staging_dirs.begin(), m_staging_dirs.end(),
+					  exp.staging_dir) == m_staging_dirs.end()) {
+			m_staging_dirs.push_back(exp.staging_dir);
+		}
+	}
+
+	for (const auto &staging_dir : m_staging_dirs) {
+		if (staging_dir == staging_dir.root_path()) {
+			m_log->Emsg("Config",
+						"POSC staging directory may not be the root directory");
+			return false;
+		}
+		// A staging directory is hidden from the namespace; if it equals or
+		// contains an export's namespace prefix, it would hide that export.
+		for (const auto &exp : m_exports) {
+			if (PathHasPrefix(exp.prefix, staging_dir)) {
+				m_log->Emsg("Config",
+							("POSC staging directory " + staging_dir.string() +
+							 " equals or contains the posc.export namespace "
+							 "prefix " +
+							 exp.prefix.string() +
+							 "; it must be a separate directory (e.g., " +
+							 (exp.prefix / ".posc").string() + ")")
+								.c_str());
 				return false;
 			}
-			m_log->Emsg("Config", "Created POSC directory", m_posc_dir.c_str());
+		}
+		// Nested staging directories would confuse the expiry scan (the
+		// inner directory looks like a per-user directory of the outer one).
+		for (const auto &other : m_staging_dirs) {
+			if (&other != &staging_dir && PathHasPrefix(other, staging_dir)) {
+				m_log->Emsg("Config",
+							("POSC staging directory " + other.string() +
+							 " is nested inside staging directory " +
+							 staging_dir.string())
+								.c_str());
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool PoscFileSystem::EnsureStagingDir(
+	const std::filesystem::path &staging_dir) {
+	struct stat sb;
+	int rv;
+	if ((rv = m_oss->Stat(staging_dir.c_str(), &sb, 0, nullptr)) != 0) {
+		if (rv == -ENOENT) {
+			m_log->Emsg("Config", "POSC directory does not exist",
+						staging_dir.c_str());
+			if ((rv = m_oss->Mkdir(staging_dir.c_str(), 0755, 1, nullptr)) !=
+				0) {
+				m_log->Emsg("Config", "Failed to create POSC directory",
+							staging_dir.c_str(), strerror(-rv));
+				return false;
+			}
+			m_log->Emsg("Config", "Created POSC directory",
+						staging_dir.c_str());
 			sb.st_mode = 0755 | S_IFDIR;
 		} else {
 			m_log->Emsg("Config",
 						"POSC directory does not exist or is not accessible",
-						m_posc_dir.c_str());
+						staging_dir.c_str());
 			return false;
 		}
 	}
 	if (!S_ISDIR(sb.st_mode)) {
 		m_log->Emsg("Config", "POSC directory is not a directory",
-					m_posc_dir.c_str());
+					staging_dir.c_str());
 		return false;
 	}
 	return true;
@@ -237,17 +359,25 @@ int PoscFileSystem::Create(const char *tid, const char *path, mode_t mode,
 }
 
 void PoscFileSystem::ExpireFiles() {
-	auto dp_raw = wrapPI.newDir(m_posc_dir.c_str());
+	for (const auto &staging_dir : m_staging_dirs) {
+		ExpireStagingDir(staging_dir);
+	}
+}
+
+void PoscFileSystem::ExpireStagingDir(
+	const std::filesystem::path &staging_dir) {
+	auto dp_raw = wrapPI.newDir(staging_dir.c_str());
 	if (!dp_raw) {
 		m_log->Emsg("ExpireFiles",
-					"Failed to create directory object for POSC directory");
+					"Failed to create directory object for POSC directory",
+					staging_dir.c_str());
 		return;
 	}
 	std::unique_ptr<XrdOssDF> dp(dp_raw);
 	XrdOucEnv env;
-	if (dp->Opendir(m_posc_dir.c_str(), env) != 0) {
+	if (dp->Opendir(staging_dir.c_str(), env) != 0) {
 		m_log->Emsg("ExpireFiles", "Failed to open POSC directory",
-					m_posc_dir.c_str());
+					staging_dir.c_str());
 		return;
 	}
 
@@ -270,15 +400,15 @@ void PoscFileSystem::ExpireFiles() {
 		XrdOucEnv userEnv(nullptr, 0, &secEnt);
 
 		if (supportsStatRet) {
-			if (sb.st_mode & S_IFDIR) {
-				ExpireUserFiles(userEnv);
+			if (S_ISDIR(sb.st_mode)) {
+				ExpireUserFiles(staging_dir, userEnv);
 			}
 		} else {
-			auto destPath = m_posc_dir / buff;
+			auto destPath = staging_dir / buff;
 			rv = wrapPI.Stat(destPath.c_str(), &sb, 0, &userEnv);
 			if (rv == 0) {
-				if (sb.st_mode & S_IFDIR) {
-					ExpireUserFiles(userEnv);
+				if (S_ISDIR(sb.st_mode)) {
+					ExpireUserFiles(staging_dir, userEnv);
 				}
 			} else if (m_log->getMsgMask() & LogMask::Warning) {
 				std::stringstream ss;
@@ -290,7 +420,7 @@ void PoscFileSystem::ExpireFiles() {
 	}
 	if (rv) {
 		m_log->Emsg("ExpireFiles", "Error reading POSC directory",
-					m_posc_dir.c_str(), strerror(-rv));
+					staging_dir.c_str(), strerror(-rv));
 	}
 	dp->Close();
 }
@@ -316,13 +446,14 @@ void PoscFileSystem::ExpireThread(PoscFileSystem *fs) {
 	m_shutdown_complete_cv.notify_one();
 }
 
-void PoscFileSystem::ExpireUserFiles(XrdOucEnv &env) {
+void PoscFileSystem::ExpireUserFiles(const std::filesystem::path &staging_dir,
+									 XrdOucEnv &env) {
 	if (!env.secEnv() || !env.secEnv()->name || (*env.secEnv()->name) == '\0') {
 		m_log->Log(LogMask::Debug, "ExpireUserFiles",
 				   "Skipping expiry for anonymous or invalid user");
 		return;
 	}
-	auto user_posc_dir = m_posc_dir / env.secEnv()->name;
+	auto user_posc_dir = staging_dir / env.secEnv()->name;
 	m_log->Log(LogMask::Debug, "Expiring all files inside directory",
 			   user_posc_dir.c_str());
 
@@ -397,7 +528,7 @@ void PoscFileSystem::ExpireUserFiles(XrdOucEnv &env) {
 	}
 	if (rv) {
 		m_log->Emsg("ExpireFiles", "Error reading POSC directory",
-					m_posc_dir.c_str(), strerror(-rv));
+					user_posc_dir.c_str(), strerror(-rv));
 	}
 	dp->Close();
 }
@@ -420,8 +551,59 @@ bool PoscFileSystem::PathHasPrefix(const std::filesystem::path &path,
 	return true;
 }
 
+std::filesystem::path
+PoscFileSystem::NormalizePath(const std::filesystem::path &path) {
+	auto result = path.lexically_normal();
+	// "/a/b/" normalizes to "/a/b/" whose final component is empty; drop it
+	// so that "/a/b/" and "/a/b" compare equal component-wise.
+	if (!result.has_filename() && result.has_relative_path()) {
+		result = result.parent_path();
+	}
+	return result;
+}
+
 bool PoscFileSystem::InPoscDir(const std::filesystem::path &path) const {
-	return PathHasPrefix(path, m_posc_dir);
+	// Normalize so that, e.g., "/ns/./.posc" or "/ns//.posc" cannot be used
+	// to reach a staging directory.
+	auto normalized = NormalizePath(path);
+	for (const auto &staging_dir : m_staging_dirs) {
+		if (PathHasPrefix(normalized, staging_dir)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PoscFileSystem::ContainsPoscDir(const std::filesystem::path &path) const {
+	auto normalized = NormalizePath(path);
+	if (normalized.empty()) {
+		return false;
+	}
+	for (const auto &staging_dir : m_staging_dirs) {
+		if (staging_dir != normalized &&
+			PathHasPrefix(staging_dir, normalized)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+std::filesystem::path
+PoscFileSystem::StagingDirFor(const std::filesystem::path &path) const {
+	auto normalized = NormalizePath(path);
+	const PoscExport *best = nullptr;
+	std::ptrdiff_t best_len = -1;
+	for (const auto &exp : m_exports) {
+		if (!PathHasPrefix(normalized, exp.prefix)) {
+			continue;
+		}
+		auto len = std::distance(exp.prefix.begin(), exp.prefix.end());
+		if (len > best_len) {
+			best = &exp;
+			best_len = len;
+		}
+	}
+	return best ? best->staging_dir : m_posc_dir;
 }
 
 bool PoscFileSystem::InBypassPrefix(const std::filesystem::path &path) const {
@@ -459,7 +641,10 @@ static std::string UserDirComponent(const char *name) {
 }
 
 std::string PoscFileSystem::GeneratePoscFile(const char *path, XrdOucEnv &env) {
-	std::filesystem::path posc_filename = m_posc_dir;
+	std::filesystem::path posc_filename = StagingDirFor(path);
+	if (posc_filename.empty()) {
+		return "";
+	}
 	if (env.secEnv() && env.secEnv()->name && (*env.secEnv()->name) != '\0') {
 		posc_filename /= UserDirComponent(env.secEnv()->name);
 	} else {
@@ -553,6 +738,14 @@ int PoscFileSystem::Rename(const char *oPath, const char *nPath,
 				   nPath);
 		return -ENOENT;
 	}
+	// Renaming a directory that holds a staging directory would move the
+	// staging directory (and in-progress uploads) along with it.
+	if (ContainsPoscDir(oPath)) {
+		m_log->Log(LogMask::Debug, "POSC",
+				   "Failing rename as source path contains a POSC directory",
+				   oPath);
+		return -EBUSY;
+	}
 
 	return wrapPI.Rename(oPath, nPath, oEnvP, nEnvP);
 }
@@ -596,7 +789,8 @@ int PoscFileSystem::StatPF(const char *path, struct stat *buff) {
 }
 
 int PoscFileSystem::StatVS(XrdOssVSInfo *vsP, const char *sname, int updt) {
-	return VerifyPath(sname, &XrdOss::StatVS, vsP, sname, updt);
+	// `sname` is a space name (and may be null), not a path.
+	return wrapPI.StatVS(vsP, sname, updt);
 }
 
 int PoscFileSystem::StatXA(const char *path, char *buff, int &blen,
@@ -938,6 +1132,13 @@ int PoscFile::Open(const char *path, int Oflag, mode_t Mode, XrdOucEnv &env) {
 		std::memory_order_relaxed);
 	for (int idx = 0; idx < 10; ++idx) {
 		m_posc_filename = m_posc_fs.GeneratePoscFile(path, env);
+		if (m_posc_filename.empty()) {
+			m_log.Log(LogMask::Error, "POSC",
+					  "No POSC staging directory configured for path (add a "
+					  "posc.export or posc.prefix line covering it):",
+					  path);
+			return -EIO;
+		}
 
 		auto rv = wrapDF.Open(m_posc_filename.c_str(), Oflag | O_EXCL | O_CREAT,
 							  0600, env);
