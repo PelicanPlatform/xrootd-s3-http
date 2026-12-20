@@ -17,6 +17,7 @@
  ***************************************************************/
 
 #include "GlobusFileSystem.hh"
+#include "Features.hh"
 #include "GlobusDirectory.hh"
 #include "GlobusFile.hh"
 #include "logging.hh"
@@ -43,6 +44,8 @@
 #include <nlohmann/json.hpp>
 
 using namespace XrdHTTPServer;
+
+XRDS3HTTP_DECLARE_FEATURES;
 
 namespace {
 
