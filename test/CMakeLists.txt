@@ -281,3 +281,11 @@ if (VERSITYGW_BIN)
   endif()
 
 endif()
+
+# The libraries that Pelican checks for multi-export support before writing
+# a configuration with httpserver.begin or globus.begin blocks.
+foreach(plugin XrdHTTPServer XrdOssHttp XrdOssGlobus)
+  add_test(NAME Features::${plugin}
+    COMMAND ${CMAKE_COMMAND} -DLIBRARY=$<TARGET_FILE:${plugin}> -DFEATURE=multi-export
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/check_features.cmake)
+endforeach()

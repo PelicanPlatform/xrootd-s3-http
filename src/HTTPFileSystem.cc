@@ -17,6 +17,7 @@
  ***************************************************************/
 
 #include "HTTPFileSystem.hh"
+#include "Features.hh"
 #include "HTTPCommands.hh"
 #include "HTTPDirectory.hh"
 #include "HTTPFile.hh"
@@ -41,6 +42,8 @@
 #include "stl_string_utils.hh"
 
 using namespace XrdHTTPServer;
+
+XRDS3HTTP_DECLARE_FEATURES;
 
 namespace {
 
