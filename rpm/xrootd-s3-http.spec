@@ -1,6 +1,6 @@
 Name:		xrootd-s3-http
-Version:        0.6.10
-Release:        2%{?dist}
+Version:        0.7.0
+Release:        1%{?dist}
 Summary:        S3/HTTP/Globus filesystem plugins for xrootd
 
 License:        Apache-2.0
@@ -61,6 +61,15 @@ rm %{buildroot}%{_libdir}/libXrdPelicanHttpCore.so
 %license LICENSE
 
 %changelog
+* Sun Dec 20 2026 Brian Bockelman <bbockelman@morgridge.org> - 0.7.0-1
+- Serve multiple exports from the HTTP and Globus plugins
+- Mark plugin libraries with the features they support
+- POSC: per-export staging directories (posc.export)
+- POSC: put each user's staging directory directly under the POSC directory
+- POSC: refuse renames into the POSC directory
+- Create a zero-length S3 object when opened with O_TRUNC
+- Report S3 object modification times in listings and stat
+
 * Sat Dec 19 2026 Mátyás Selmeci <mselmeci@wisc.edu> - 0.6.10-2
 - Simplify spec file
 
